@@ -2,6 +2,8 @@ using Cove.Core.DTOs;
 using Cove.Core.Entities;
 using Cove.Core.Interfaces;
 
+using Microsoft.EntityFrameworkCore;
+
 namespace AI.Faces;
 
 internal sealed class AiFaceSuggester(
@@ -13,7 +15,8 @@ internal sealed class AiFaceSuggester(
     IEmbeddingService embeddingService,
     AiFaceReferencePackStore referencePackStore,
     AiFaceReferenceSuggestionDecisionStore referenceSuggestionDecisionStore,
-    AiFaceReferencePerformerResolver referencePerformerResolver) : IFaceSuggester
+    AiFaceReferencePerformerResolver referencePerformerResolver,
+    DbContext db) : IFaceSuggester
 {
     private const int SourceEmbeddingCount = 4;
     private const int CandidateK = 40;
@@ -188,6 +191,11 @@ internal sealed class AiFaceSuggester(
             .GroupBy(static evidence => int.Parse(evidence.HostKey["image:".Length..]))
             .ToDictionary(static g => g.Key, static g => g.ToArray());
 
+        var explainedPerformerIdsByHostKey = await LoadPerformersExplainedByLinkedFacesAsync(
+            videoPerformerEvidenceByHostId.Keys.ToArray(),
+            imagePerformerEvidenceByHostId.Keys.ToArray(),
+            cancellationToken);
+
         var boostedByFaceId = new Dictionary<int, IReadOnlyList<FaceSuggestionDto>>();
         foreach (var faceId in distinctFaceIds)
         {
@@ -200,6 +208,8 @@ internal sealed class AiFaceSuggester(
             var hostPerformers = videoIds
                 .SelectMany(id => videoPerformerEvidenceByHostId.GetValueOrDefault(id) ?? [])
                 .Concat(imageIds.SelectMany(id => imagePerformerEvidenceByHostId.GetValueOrDefault(id) ?? []))
+                .Where(evidence => !explainedPerformerIdsByHostKey.TryGetValue(evidence.HostKey, out var explained)
+                    || !explained.Contains(evidence.PerformerId))
                 .ToArray();
             suggestionsByFaceId.TryGetValue(faceId, out var suggestions);
             var boosted = ApplyHostEvidenceBoost(suggestions ?? [], hostPerformers, hostKeys, maxResults);
@@ -208,6 +218,45 @@ internal sealed class AiFaceSuggester(
         }
 
         return boostedByFaceId;
+    }
+
+    // A performer tagged on a video or image is evidence for an unlinked face there only while no other face accounts
+    // for the tag. Once another face on the same video or image is linked to that performer, the tag is explained
+    // (linking a face is itself what tags its videos and images), and the unlinked face is more likely someone else:
+    // two faces of one performer on the same video or image are rare. Counting the tag anyway suggests the co-star
+    // for every other face in the picture, with a confidence that can outrank a real visual match.
+    //
+    // Every face the suggester scores is unlinked, so any linked face on the host is another face. Looks only at
+    // stored appearances; a linked face known to a host through detections alone does not explain its tag.
+    private async Task<IReadOnlyDictionary<string, HashSet<int>>> LoadPerformersExplainedByLinkedFacesAsync(
+        IReadOnlyCollection<int> taggedVideoIds,
+        IReadOnlyCollection<int> taggedImageIds,
+        CancellationToken cancellationToken)
+    {
+        var explained = new Dictionary<string, HashSet<int>>(StringComparer.OrdinalIgnoreCase);
+        if (taggedVideoIds.Count == 0 && taggedImageIds.Count == 0)
+            return explained;
+
+        var linkedFaces = db.Set<Face>().AsNoTracking()
+            .Where(static face => face.PerformerId != null && face.MergedIntoFaceId == null);
+        var rows = await db.Set<FaceAppearance>().AsNoTracking()
+            .Where(appearance =>
+                (appearance.HostType == FaceAppearanceHostType.Video && taggedVideoIds.Contains(appearance.HostId))
+                || (appearance.HostType == FaceAppearanceHostType.Image && taggedImageIds.Contains(appearance.HostId)))
+            .Join(linkedFaces, static appearance => appearance.FaceId, static face => face.Id,
+                static (appearance, face) => new { appearance.HostType, appearance.HostId, PerformerId = face.PerformerId!.Value })
+            .Distinct()
+            .ToListAsync(cancellationToken);
+
+        foreach (var row in rows)
+        {
+            var hostKey = row.HostType == FaceAppearanceHostType.Video ? $"video:{row.HostId}" : $"image:{row.HostId}";
+            if (!explained.TryGetValue(hostKey, out var performerIds))
+                explained[hostKey] = performerIds = [];
+            performerIds.Add(row.PerformerId);
+        }
+
+        return explained;
     }
 
     private static IReadOnlyList<FaceSuggestionDto> ApplyHostEvidenceBoost(

@@ -237,6 +237,96 @@ public sealed class AiFaceSuggesterTests
         }
     }
 
+    // A tag another face already explains says nothing about this face: the two images are tagged with a performer
+    // only because the other face in them is linked to that performer.
+    [Fact]
+    public async Task SuggestAsync_IgnoresPerformerTagExplainedByAnotherLinkedFaceOnTheSameImage()
+    {
+        await using var provider = CreateProvider();
+
+        await using (var scope = provider.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+            db.Performers.AddRange(
+                new Performer { Id = 31, Name = "Tagged Co-star" },
+                new Performer { Id = 32, Name = "Looks Like This Face" });
+            db.Images.AddRange(
+                new Image { Id = 9001, Title = "Shared Image A" },
+                new Image { Id = 9002, Title = "Shared Image B" });
+            db.Set<ImagePerformer>().AddRange(
+                new ImagePerformer { ImageId = 9001, PerformerId = 31 },
+                new ImagePerformer { ImageId = 9002, PerformerId = 31 });
+            db.Faces.AddRange(
+                new Face { Id = 1, Label = "Target Face", PrimarySourceKey = "face-0001" },
+                new Face { Id = 2, Label = "Co-star Face", PerformerId = 31, PrimarySourceKey = "face-0002" },
+                new Face { Id = 3, Label = "Same Person Elsewhere", PerformerId = 32, PrimarySourceKey = "face-0003" });
+            db.FaceAppearances.AddRange(
+                CreateAppearance(1, FaceAppearanceHostType.Image, 9001),
+                CreateAppearance(1, FaceAppearanceHostType.Image, 9002),
+                CreateAppearance(2, FaceAppearanceHostType.Image, 9001),
+                CreateAppearance(2, FaceAppearanceHostType.Image, 9002),
+                CreateAppearance(3, FaceAppearanceHostType.Image, 9003));
+            db.Embeddings.AddRange(
+                CreateFaceEmbedding(1, [1f, 0f]),
+                CreateFaceEmbedding(2, [0f, 1f]),
+                CreateFaceEmbedding(3, [0.8f, 0.6f]));
+
+            await db.SaveChangesAsync();
+        }
+
+        await using (var scope = provider.CreateAsyncScope())
+        {
+            var suggester = scope.ServiceProvider.GetRequiredService<IFaceSuggester>();
+            var suggestions = await suggester.SuggestForAsync(1, 5);
+
+            Assert.Equal(32, suggestions[0].PerformerId);
+            Assert.DoesNotContain(suggestions, static suggestion => suggestion.Why.Contains("tagged", StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    // Only the explained tag is set aside. A second performer tagged on the same video, with no linked face of
+    // their own there, is still evidence for the unlinked face.
+    [Fact]
+    public async Task SuggestAsync_KeepsPerformerTagThatNoOtherLinkedFaceExplains()
+    {
+        await using var provider = CreateProvider();
+
+        await using (var scope = provider.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+            db.Performers.AddRange(
+                new Performer { Id = 41, Name = "Explained Performer" },
+                new Performer { Id = 42, Name = "Unexplained Performer" });
+            db.Videos.Add(new Video { Id = 9101, Title = "Two Performer Video" });
+            db.Set<VideoPerformer>().AddRange(
+                new VideoPerformer { VideoId = 9101, PerformerId = 41 },
+                new VideoPerformer { VideoId = 9101, PerformerId = 42 });
+            db.Faces.AddRange(
+                new Face { Id = 1, Label = "Target Face", PrimarySourceKey = "face-0001" },
+                new Face { Id = 2, Label = "Explained Performer Face", PerformerId = 41, PrimarySourceKey = "face-0002" },
+                // A merged face is a tombstone: its link explains nothing.
+                new Face { Id = 4, Label = "Merged Away", PerformerId = 42, MergedIntoFaceId = 2, PrimarySourceKey = "face-0004" });
+            db.FaceAppearances.AddRange(
+                CreateAppearance(1, FaceAppearanceHostType.Video, 9101),
+                CreateAppearance(2, FaceAppearanceHostType.Video, 9101),
+                CreateAppearance(4, FaceAppearanceHostType.Video, 9101));
+
+            await db.SaveChangesAsync();
+        }
+
+        await using (var scope = provider.CreateAsyncScope())
+        {
+            var suggester = scope.ServiceProvider.GetRequiredService<IFaceSuggester>();
+            var suggestion = Assert.Single(await suggester.SuggestForAsync(1, 5));
+
+            Assert.Equal(42, suggestion.PerformerId);
+            Assert.Contains("Already tagged on 1 video or image", suggestion.Why, StringComparison.Ordinal);
+        }
+    }
+
+    private static FaceAppearance CreateAppearance(int faceId, FaceAppearanceHostType hostType, int hostId)
+        => new() { FaceId = faceId, HostType = hostType, HostId = hostId, SampleCount = 1, SourceKey = "ai-faces" };
+
     private static ServiceProvider CreateProvider(string? referenceRoot = null)
     {
         var services = new ServiceCollection();
@@ -247,6 +337,7 @@ public sealed class AiFaceSuggesterTests
         Directory.CreateDirectory(referenceRoot);
 
         services.AddDbContext<CoveContext>(options => options.UseInMemoryDatabase(databaseName, databaseRoot));
+        services.AddScoped<DbContext>(static sp => sp.GetRequiredService<CoveContext>());
         services.AddScoped<IFaceRepository, FaceRepository>();
         services.AddScoped<IEmbeddingRepository, EmbeddingRepository>();
         services.AddScoped<IDetectionRepository, DetectionRepository>();
