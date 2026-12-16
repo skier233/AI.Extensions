@@ -44,6 +44,7 @@ internal sealed class AiFacePreparationService
     private readonly AiFaceIdentityReconciler _identityReconciler;
     private readonly AiFaceReferencePackStore? _referencePackStore;
     private readonly AiFaceIdentityExclusionStore? _exclusionStore;
+    private readonly Func<IReadOnlyCollection<string>, CancellationToken, Task<AiFaceLinkedPerformers>>? _linkedPerformerLoader;
 
     public AiFacePreparationService(IFaceIdentityStore store)
         : this(store, new AiAssetFaceClusterer(), new AiFaceIdentityReconciler(), null)
@@ -55,13 +56,15 @@ internal sealed class AiFacePreparationService
         AiAssetFaceClusterer assetClusterer,
         AiFaceIdentityReconciler? identityReconciler = null,
         AiFaceReferencePackStore? referencePackStore = null,
-        AiFaceIdentityExclusionStore? exclusionStore = null)
+        AiFaceIdentityExclusionStore? exclusionStore = null,
+        Func<IReadOnlyCollection<string>, CancellationToken, Task<AiFaceLinkedPerformers>>? linkedPerformerLoader = null)
     {
         _store = store;
         _assetClusterer = assetClusterer;
         _identityReconciler = identityReconciler ?? new AiFaceIdentityReconciler();
         _referencePackStore = referencePackStore;
         _exclusionStore = exclusionStore;
+        _linkedPerformerLoader = linkedPerformerLoader;
     }
 
     public async Task<AiPreparedArtifactBatch> PrepareAsync(AiDispatchRequest request, CancellationToken ct = default)
@@ -107,6 +110,22 @@ internal sealed class AiFacePreparationService
             : await _exclusionStore.LoadAsync(ct);
         await using var transaction = await _store.BeginIncrementalAsync(candidateVectors, candidateReferenceIds, CandidateK, ct);
         var snapshot = transaction.Snapshot;
+        // A user who linked two faces to different performers said they are different people, so a run never
+        // merges them however alike they look. The links only keep identities apart here: lowering the merge
+        // floor for faces of one performer is the merge task's job, which screens out doubtful links first.
+        // One instance serves both passes below, so a link a merge passed on in the first holds in the second.
+        var linkedPerformers = _linkedPerformerLoader is null
+            ? null
+            : await _linkedPerformerLoader(snapshot.Identities.Select(static identity => identity.FaceKey).ToArray(), ct);
+        // Keep manually merged identities for undo, but never assign new tracks to a hidden face.
+        var hidden = linkedPerformers is { MergedFaceKeys.Count: > 0 }
+            ? snapshot.Identities.Where(identity => linkedPerformers.MergedFaceKeys.Contains(identity.FaceKey)).ToList()
+            : [];
+        if (hidden.Count > 0)
+        {
+            snapshot.Identities.RemoveAll(identity => linkedPerformers!.MergedFaceKeys.Contains(identity.FaceKey));
+        }
+
         // Per-asset: skip whole-snapshot reference re-matching (the dominant cost with a large pack). The
         // assignment loop below reference-matches this image's own faces; loaded candidates are already
         // settled. Pack-import backfill still does the full re-match.
@@ -115,8 +134,9 @@ internal sealed class AiFacePreparationService
             referencePack,
             settings,
             applyReferenceMatches: false,
-            new AiFaceReconciliationContext(userExclusions, request.Context.AssetId));
+            new AiFaceReconciliationContext(userExclusions, request.Context.AssetId, linkedPerformers) { LinksLowerMergeFloor = false });
 
+        userExclusions = userExclusions.Remap(initialReconciliation.MergedFaceKeyMap);
         var emittedFaces = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var unresolvedTracks = 0;
         var lowQualityCreationSkips = 0;
@@ -220,7 +240,7 @@ internal sealed class AiFacePreparationService
             }
 
             referenceApplied = TryApplyReferenceMatch(identity, referenceMatch);
-            UpdateIdentity(identity, request, track, identityEmbeddings);
+            UpdateIdentity(identity, request, track, identityEmbeddings, settings.IdentityMatchThreshold);
             if (TryPromoteIdentity(request, identity, track, settings, referenceApplied))
             {
                 promotedIdentityCount++;
@@ -243,7 +263,8 @@ internal sealed class AiFacePreparationService
         var assetExclusions = AiFaceIdentityExclusions.FromPairs(BuildConcurrentIdentityPairs(coOccurrence, footprintByFaceKey));
         var reconciliationContext = new AiFaceReconciliationContext(
             userExclusions.IsEmpty ? assetExclusions : assetExclusions.With(userExclusions.Pairs),
-            request.Context.AssetId);
+            request.Context.AssetId,
+            linkedPerformers) { LinksLowerMergeFloor = false };
         var finalReconciliation = _identityReconciler.Reconcile(
             snapshot, referencePack, settings, applyReferenceMatches: false, reconciliationContext);
 
@@ -283,6 +304,7 @@ internal sealed class AiFacePreparationService
             EmitTrackEmbedding(batch, request, preparedTrack.Track, identity.FaceKey, preparedTrack.IdentityEmbeddings);
         }
 
+        snapshot.Identities.AddRange(hidden);
         await transaction.CommitAsync(ct);
 
         // Keep user split decisions pointing at surviving identities after reconciliation folded any of
@@ -291,7 +313,7 @@ internal sealed class AiFacePreparationService
         {
             var mergedFaceKeyMap = CombineMergedFaceKeyMaps(
                 initialReconciliation.MergedFaceKeyMap, finalReconciliation.MergedFaceKeyMap);
-            await _exclusionStore.RemapAsync(mergedFaceKeyMap, ct);
+            await _exclusionStore.RemapAsync(mergedFaceKeyMap, CancellationToken.None);
         }
 
         if (concurrencyBlockedMatches > 0)
@@ -1184,7 +1206,7 @@ internal sealed class AiFacePreparationService
         return snapshot.Identities.FirstOrDefault(candidate => string.Equals(candidate.FaceKey, identity.FaceKey, StringComparison.OrdinalIgnoreCase));
     }
 
-    private static void UpdateIdentity(StoredFaceIdentity identity, AiDispatchRequest request, PreparedFaceTrack track, IReadOnlyList<RepresentativeFaceEmbedding> anchors)
+    private static void UpdateIdentity(StoredFaceIdentity identity, AiDispatchRequest request, PreparedFaceTrack track, IReadOnlyList<RepresentativeFaceEmbedding> anchors, double anchorCoverageSimilarity)
     {
         var assetId = request.Context.AssetId;
         identity.ObservationCount += track.Samples.Count;
@@ -1231,13 +1253,9 @@ internal sealed class AiFacePreparationService
             });
         }
 
-        if (identity.Anchors.Count > MaxAnchorsPerIdentity)
-        {
-            identity.Anchors = identity.Anchors
-                .OrderByDescending(static anchor => anchor.QualityScore)
-                .Take(MaxAnchorsPerIdentity)
-                .ToList();
-        }
+        // Keep the anchors that between them resemble the most of the face's anchors, not the sharpest, so a
+        // newly seen look of the face is not dropped for one more close-up of a look it already knows.
+        identity.Anchors = AiFaceAnchorSelector.SelectForCoverage(identity.Anchors, anchorCoverageSimilarity, MaxAnchorsPerIdentity);
     }
 
     private static void RememberIdentityAsset(StoredFaceIdentity identity, string assetId)

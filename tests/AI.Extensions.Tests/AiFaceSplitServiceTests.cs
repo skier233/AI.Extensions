@@ -117,6 +117,73 @@ public sealed class AiFaceSplitServiceTests
     }
 
     [Fact]
+    public async Task Split_GivesTheNewFaceAnIdentityWhenTheMovedPersonLooksLikeManyOthers()
+    {
+        // The usual real case: the person being moved off Jane's face looks nothing like Jane but like
+        // plenty of other identities in the library, so Jane's identity is not among the identities
+        // nearest to the moved samples.
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        var extensionStore = new TestExtensionStore();
+        var lookalikes = Enumerable.Range(100, 21).Select(static ordinal => new StoredFaceIdentity
+        {
+            FaceKey = $"face-{ordinal:0000}",
+            LifecycleStatus = StoredFaceIdentityLifecycle.Promoted,
+            PromotionReason = "video-evidence",
+            AssetIds = [$"video-{ordinal}"],
+            Anchors = [new StoredFaceAnchor { ModelKey = "m", QualityScore = 20, Vector = [0.2f, 0f, 0.98f] }],
+        });
+        var identityStore = new InMemoryFaceIdentityStore(new FaceIdentitySnapshot
+        {
+            NextIdentityOrdinal = 200,
+            Identities =
+            [
+                new StoredFaceIdentity
+                {
+                    FaceKey = "face-0001",
+                    Label = "Jane",
+                    LifecycleStatus = StoredFaceIdentityLifecycle.Promoted,
+                    PromotionReason = "video-evidence",
+                    AssetIds = ["video-101", "video-102"],
+                    Anchors = [new StoredFaceAnchor { ModelKey = "m", QualityScore = 20, Vector = [1f, 0f, 0f] }],
+                },
+                .. lookalikes,
+            ],
+        });
+        await using var provider = CreateProvider(extensionStore, identityStore);
+
+        int faceId;
+        await using (var scope = provider.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+            var face = new Face { Label = "Jane", PrimarySourceKey = "face-0001" };
+            db.Faces.Add(face);
+            await db.SaveChangesAsync();
+            faceId = face.Id;
+
+            AddTrack(db, faceId, hostId: 101, runId: "run-101", groupKey: "asset-face-1", vector: [1f, 0f, 0f]);
+            AddTrack(db, faceId, hostId: 101, runId: "run-101", groupKey: "asset-face-2", vector: [0f, 0f, 1f]);
+            AddTrack(db, faceId, hostId: 102, runId: "run-102", groupKey: "asset-face-1", vector: [0.99f, 0.0447f, 0f]);
+            await db.SaveChangesAsync();
+        }
+
+        var exclusionStore = provider.GetRequiredService<AiFaceIdentityExclusionStore>();
+        var service = new AiFaceSplitService(provider.GetRequiredService<IServiceScopeFactory>(), exclusionStore);
+
+        var result = await service.SplitAsync(faceId, "video", 101, ["asset-face-2"]);
+
+        Assert.True(result.CreatedNewFace);
+        Assert.True(result.RecordedIdentitySplit);
+        var snapshot = await identityStore.LoadAsync();
+        var created = Assert.Single(snapshot.Identities, identity => identity.FaceKey == result.TargetFaceKey);
+        Assert.Equal([0f, 0f, 1f], Assert.Single(created.Anchors).Vector);
+        Assert.Equal([1f, 0f, 0f], Assert.Single(snapshot.Identities.Single(identity => identity.FaceKey == "face-0001").Anchors).Vector);
+        Assert.Equal(23, snapshot.Identities.Count);
+
+        var exclusions = await exclusionStore.LoadAsync();
+        Assert.True(exclusions.Excludes("face-0001", result.TargetFaceKey));
+    }
+
+    [Fact]
     public async Task Split_RefusesToEmptyTheFace()
     {
         AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
@@ -396,16 +463,28 @@ public sealed class AiFaceSplitServiceTests
         public Task<FaceIdentitySnapshot> LoadAsync(CancellationToken ct = default)
             => Task.FromResult(_snapshot);
 
+        // Like the DB store, an incremental load holds only the candidateK identities nearest to the query
+        // vectors, and a face-key load only those keys; a test seeding fewer identities than candidateK
+        // therefore sees them all, as before.
         public Task<FaceIdentityTransaction> BeginIncrementalAsync(
             IReadOnlyList<IReadOnlyList<float>> queryVectors,
             IReadOnlyCollection<string> referenceExternalIds,
             int candidateK,
             CancellationToken ct = default)
-            => Begin();
+            => Begin(_snapshot.Identities
+                .OrderByDescending(identity => identity.Anchors
+                    .SelectMany(anchor => queryVectors.Select(query => Dot(anchor.Vector, query)))
+                    .DefaultIfEmpty(double.MinValue)
+                    .Max())
+                .Take(candidateK));
 
-        public Task<FaceIdentityTransaction> BeginFullAsync(CancellationToken ct = default) => Begin();
+        public Task<FaceIdentityTransaction> BeginFullAsync(CancellationToken ct = default) => Begin(_snapshot.Identities);
 
-        public Task<FaceIdentityTransaction> BeginForFaceKeysAsync(IReadOnlyCollection<string> faceKeys, CancellationToken ct = default) => Begin();
+        public Task<FaceIdentityTransaction> BeginForFaceKeysAsync(IReadOnlyCollection<string> faceKeys, CancellationToken ct = default)
+            => Begin(_snapshot.Identities.Where(identity => faceKeys.Contains(identity.FaceKey, StringComparer.Ordinal)));
+
+        private static double Dot(IReadOnlyList<float> left, IReadOnlyList<float> right)
+            => left.Zip(right, static (l, r) => (double)l * r).Sum();
 
         public Task DeleteByFaceKeyAsync(string faceKey, CancellationToken ct = default)
         {
@@ -419,14 +498,27 @@ public sealed class AiFaceSplitServiceTests
             return Task.CompletedTask;
         }
 
-        private Task<FaceIdentityTransaction> Begin()
-            => Task.FromResult<FaceIdentityTransaction>(new InMemoryTransaction(Clone(_snapshot), committed => _snapshot = committed));
+        // Commit writes back what the transaction loaded (changed, removed or added) and keeps every
+        // identity it never loaded, as the DB store's diff does.
+        private Task<FaceIdentityTransaction> Begin(IEnumerable<StoredFaceIdentity> loaded)
+        {
+            var loadedKeys = loaded.Select(static identity => identity.FaceKey).ToHashSet(StringComparer.Ordinal);
+            var working = Clone(_snapshot, loadedKeys);
+            return Task.FromResult<FaceIdentityTransaction>(new InMemoryTransaction(working, committed => _snapshot = new FaceIdentitySnapshot
+            {
+                NextIdentityOrdinal = committed.NextIdentityOrdinal,
+                Identities = _snapshot.Identities
+                    .Where(identity => !loadedKeys.Contains(identity.FaceKey))
+                    .Concat(committed.Identities)
+                    .ToList(),
+            }));
+        }
 
-        private static FaceIdentitySnapshot Clone(FaceIdentitySnapshot source)
+        private static FaceIdentitySnapshot Clone(FaceIdentitySnapshot source, IReadOnlySet<string> keys)
             => new()
             {
                 NextIdentityOrdinal = source.NextIdentityOrdinal,
-                Identities = source.Identities.Select(static identity => new StoredFaceIdentity
+                Identities = source.Identities.Where(identity => keys.Contains(identity.FaceKey)).Select(static identity => new StoredFaceIdentity
                 {
                     FaceKey = identity.FaceKey,
                     Label = identity.Label,

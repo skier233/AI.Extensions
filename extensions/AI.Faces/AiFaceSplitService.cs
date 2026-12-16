@@ -97,6 +97,8 @@ internal sealed class AiFaceSplitService(
         }
 
         await using var scope = scopeFactory.CreateAsyncScope();
+        var workGate = scope.ServiceProvider.GetService<AiFaceIdentityWorkGate>();
+        using var work = workGate is null ? null : await workGate.EnterMergeAsync(ct);
         var faceRepo = scope.ServiceProvider.GetRequiredService<IFaceRepository>();
         var embeddingRepo = scope.ServiceProvider.GetRequiredService<IEmbeddingRepository>();
         var detectionRepo = scope.ServiceProvider.GetRequiredService<IDetectionRepository>();
@@ -612,7 +614,13 @@ internal sealed class AiFaceSplitService(
             return (existingTargetFaceKey, false);
         }
 
-        await using var transaction = await identityStore.BeginIncrementalAsync([movingCentroid], [], TargetCandidateK, ct);
+        // Load the two identities this split edits by key. A similarity search around the moved samples
+        // finds the people they look like, and the source face rarely is one of them, since the samples
+        // are being moved off it precisely because they are someone else.
+        string[] faceKeys = string.IsNullOrWhiteSpace(existingTargetFaceKey)
+            ? [sourceFaceKey]
+            : [sourceFaceKey, existingTargetFaceKey];
+        await using var transaction = await identityStore.BeginForFaceKeysAsync(faceKeys, ct);
         var snapshot = transaction.Snapshot;
         var source = snapshot.Identities.FirstOrDefault(identity =>
             string.Equals(identity.FaceKey, sourceFaceKey, StringComparison.OrdinalIgnoreCase));

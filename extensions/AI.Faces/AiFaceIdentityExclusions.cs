@@ -115,34 +115,124 @@ internal sealed class AiFaceIdentityExclusions
 
 /// <summary>
 /// Optional context for a reconciliation pass. Both members narrow behaviour that was previously
-/// unconditional, and both default to "unknown", which reproduces the previous behaviour:
+/// unconditional:
 /// <list type="bullet">
 /// <item><see cref="Exclusions"/> vetoes merges between identities proven to be different people;</item>
 /// <item><see cref="CurrentAssetId"/> scopes the relaxed same-asset consolidation floors to the asset
 /// actually being processed. Those relaxations exist to reunite one performer fragmented across several
 /// clusters of the video being analysed; leaving them switched on for every later run meant two
 /// co-performers who happened to share one old video could still be merged at the relaxed floor by an
-/// unrelated asset's run, long after the co-occurrence evidence was gone.</item>
+/// unrelated asset's run, long after the co-occurrence evidence was gone. A pass with no asset, such as a
+/// pack import or a merge task, uses the strict same-asset floor.</item>
 /// </list>
 /// </summary>
 internal sealed record AiFaceReconciliationContext(
     AiFaceIdentityExclusions Exclusions,
-    string? CurrentAssetId)
+    string? CurrentAssetId,
+    AiFaceLinkedPerformers? LinkedPerformers = null)
 {
     public static readonly AiFaceReconciliationContext Unscoped = new(AiFaceIdentityExclusions.Empty, null);
 
     public bool Excludes(StoredFaceIdentity left, StoredFaceIdentity right)
-        => Exclusions.Excludes(left.FaceKey, right.FaceKey);
+        => LinkedPerformers?.MergedFaceKeys.Contains(left.FaceKey) == true
+           || LinkedPerformers?.MergedFaceKeys.Contains(right.FaceKey) == true
+           || Exclusions.Excludes(left.FaceKey, right.FaceKey);
+
+    /// <summary>True when the user linked the two identities' faces to two different performers.</summary>
+    public bool LinksDifferentPerformers(StoredFaceIdentity left, StoredFaceIdentity right)
+        => LinkedPerformers is not null
+           && LinkedPerformers.TryGet(left.FaceKey, out var leftPerformerId)
+           && LinkedPerformers.TryGet(right.FaceKey, out var rightPerformerId)
+           && leftPerformerId != rightPerformerId;
+
+    /// <summary>True when the user linked both identities' faces to the same performer.</summary>
+    public bool LinksSamePerformer(StoredFaceIdentity left, StoredFaceIdentity right)
+        => LinkedPerformers is not null
+           && LinkedPerformers.TryGet(left.FaceKey, out var leftPerformerId)
+           && LinkedPerformers.TryGet(right.FaceKey, out var rightPerformerId)
+           && leftPerformerId == rightPerformerId;
 
     /// <summary>
-    /// Whether the relaxed same-asset consolidation floor may be used for this pair. Allowed when the
-    /// caller did not scope the pass to an asset (whole-graph backfill, tests) or when both identities
-    /// were observed in the asset being processed right now.
+    /// Whether the relaxed same-asset consolidation floor may be used for this pair: only when both
+    /// identities were observed in the asset being processed right now, where co-occurrence vetoes the
+    /// co-performer case. Without an asset there is no such veto, and because a merged face keeps its
+    /// reference, a relaxed floor would chain a reference face through one co-star after another.
     /// </summary>
     public bool AllowsSameAssetRelaxation(StoredFaceIdentity left, StoredFaceIdentity right)
-        => string.IsNullOrWhiteSpace(CurrentAssetId)
-           || (Contains(left, CurrentAssetId) && Contains(right, CurrentAssetId));
+        => !string.IsNullOrWhiteSpace(CurrentAssetId)
+           && Contains(left, CurrentAssetId)
+           && Contains(right, CurrentAssetId);
+
+    /// <summary>
+    /// Whether a link of both identities to one performer lowers their merge floor to
+    /// <see cref="AiFacesSettings.LinkedPerformerConsolidationSimilarityThreshold"/>. The merge task, which
+    /// screens out doubtful links first, keeps it on; a whole-graph pass uses links only to keep people apart.
+    /// </summary>
+    public bool LinksLowerMergeFloor { get; init; } = true;
 
     private static bool Contains(StoredFaceIdentity identity, string assetId)
         => identity.AssetIds.Any(value => string.Equals(value, assetId, StringComparison.OrdinalIgnoreCase));
+}
+
+/// <summary>
+/// The Cove performer each identity's face is linked to, keyed by face key. A link is a user's statement of
+/// who the face is, which is stronger evidence than any embedding similarity in both directions: faces
+/// linked to different performers are different people, and faces linked to the same performer are one
+/// person whose looks the model split apart.
+///
+/// Mutable for the length of one reconciliation pass: when a merge folds a linked identity into an
+/// unlinked one, the survivor carries the link, the same way the persisted Cove face takes over the
+/// duplicate's performer.
+/// </summary>
+internal sealed class AiFaceLinkedPerformers
+{
+    private readonly Dictionary<string, int> _performerIdByFaceKey;
+
+    private AiFaceLinkedPerformers(Dictionary<string, int> performerIdByFaceKey)
+    {
+        _performerIdByFaceKey = performerIdByFaceKey;
+    }
+
+    public int Count => _performerIdByFaceKey.Count;
+
+    // Manual merges leave both identities in storage so undo can restore the source.
+    public HashSet<string> MergedFaceKeys { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public static AiFaceLinkedPerformers FromLinks(IEnumerable<KeyValuePair<string, int>> links)
+    {
+        var map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (faceKey, performerId) in links)
+        {
+            if (!string.IsNullOrWhiteSpace(faceKey))
+            {
+                map[faceKey] = performerId;
+            }
+        }
+
+        return new AiFaceLinkedPerformers(map);
+    }
+
+    public bool TryGet(string? faceKey, out int performerId)
+    {
+        performerId = 0;
+        return !string.IsNullOrWhiteSpace(faceKey) && _performerIdByFaceKey.TryGetValue(faceKey, out performerId);
+    }
+
+    /// <summary>
+    /// Records that <paramref name="duplicateFaceKey"/> was merged into <paramref name="targetFaceKey"/>.
+    /// Returns true when the target gained a link it did not have.
+    /// </summary>
+    public bool Fold(string duplicateFaceKey, string targetFaceKey)
+    {
+        var gained = false;
+        if (!_performerIdByFaceKey.ContainsKey(targetFaceKey)
+            && _performerIdByFaceKey.TryGetValue(duplicateFaceKey, out var performerId))
+        {
+            _performerIdByFaceKey[targetFaceKey] = performerId;
+            gained = true;
+        }
+
+        _performerIdByFaceKey.Remove(duplicateFaceKey);
+        return gained;
+    }
 }
