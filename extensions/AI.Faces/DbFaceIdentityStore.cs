@@ -27,6 +27,9 @@ internal interface IFaceIdentityStore
 
     Task<FaceIdentityTransaction> BeginFullAsync(CancellationToken ct = default);
 
+    /// <summary>Loads exactly the identities with these face keys, for a pass scoped to known faces.</summary>
+    Task<FaceIdentityTransaction> BeginForFaceKeysAsync(IReadOnlyCollection<string> faceKeys, CancellationToken ct = default);
+
     Task DeleteByFaceKeyAsync(string faceKey, CancellationToken ct = default);
 
     Task ClearAllAsync(CancellationToken ct = default);
@@ -44,22 +47,27 @@ internal sealed class DbFaceIdentityStore(
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     private bool _importChecked;
+    private int? _highestOrdinal;
 
     public Task<FaceIdentityTransaction> BeginIncrementalAsync(
         IReadOnlyList<IReadOnlyList<float>> queryVectors,
         IReadOnlyCollection<string> referenceExternalIds,
         int candidateK,
         CancellationToken ct = default)
-        => BeginAsync(loadAll: false, queryVectors, referenceExternalIds, candidateK, ct);
+        => BeginAsync(loadAll: false, queryVectors, referenceExternalIds, candidateK, faceKeys: null, ct);
 
     public Task<FaceIdentityTransaction> BeginFullAsync(CancellationToken ct = default)
-        => BeginAsync(loadAll: true, [], [], 0, ct);
+        => BeginAsync(loadAll: true, [], [], 0, faceKeys: null, ct);
+
+    public Task<FaceIdentityTransaction> BeginForFaceKeysAsync(IReadOnlyCollection<string> faceKeys, CancellationToken ct = default)
+        => BeginAsync(loadAll: false, [], [], 0, faceKeys, ct);
 
     private async Task<FaceIdentityTransaction> BeginAsync(
         bool loadAll,
         IReadOnlyList<IReadOnlyList<float>> queryVectors,
         IReadOnlyCollection<string> referenceExternalIds,
         int candidateK,
+        IReadOnlyCollection<string>? faceKeys,
         CancellationToken ct)
     {
         await _gate.WaitAsync(ct);
@@ -76,6 +84,19 @@ internal sealed class DbFaceIdentityStore(
             if (loadAll)
             {
                 baseline = await identities.Include(item => item.Anchors).ToListAsync(ct);
+            }
+            else if (faceKeys is not null)
+            {
+                var keys = faceKeys
+                    .Where(static value => !string.IsNullOrWhiteSpace(value))
+                    .Distinct(StringComparer.Ordinal)
+                    .ToArray();
+                baseline = keys.Length == 0
+                    ? []
+                    : await identities
+                        .Include(item => item.Anchors)
+                        .Where(item => keys.Contains(item.FaceKey))
+                        .ToListAsync(ct);
             }
             else
             {
@@ -96,11 +117,23 @@ internal sealed class DbFaceIdentityStore(
             }
 
             // NextIdentityOrdinal must stay globally unique even though we only loaded a subset.
+            // A merge removes the identity but leaves its Cove face available for undo. Reserve those
+            // keys once on startup, then keep the high-water mark under the same gate as allocation.
+            if (_highestOrdinal is null)
+            {
+                var keys = await db.Set<Cove.Core.Entities.Face>().AsNoTracking().IgnoreQueryFilters()
+                    .Where(face => face.PrimarySourceKey != null && face.PrimarySourceKey.StartsWith("face-"))
+                    .Select(face => face.PrimarySourceKey!)
+                    .ToListAsync(ct);
+                _highestOrdinal = keys.Select(static key => int.TryParse(key.AsSpan(5), out var value) ? value : 0)
+                    .DefaultIfEmpty().Max();
+            }
             var maxOrdinal = await identities.Select(item => (int?)item.Ordinal).MaxAsync(ct) ?? 0;
+            _highestOrdinal = Math.Max(_highestOrdinal.Value, maxOrdinal);
 
             var snapshot = new FaceIdentitySnapshot
             {
-                NextIdentityOrdinal = maxOrdinal + 1,
+                NextIdentityOrdinal = checked(_highestOrdinal.Value + 1),
                 Identities = baseline.Select(ToStored).ToList(),
             };
 
@@ -149,6 +182,7 @@ internal sealed class DbFaceIdentityStore(
             // Delete anchors first (no cascade guarantee on a bulk identity delete across providers).
             await db.Set<ExtAiFacesIdentityAnchorEntity>().ExecuteDeleteAsync(ct);
             await db.Set<ExtAiFacesIdentityEntity>().ExecuteDeleteAsync(ct);
+            _highestOrdinal = null;
         }
         finally
         {

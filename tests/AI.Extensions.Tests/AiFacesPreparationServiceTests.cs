@@ -1663,6 +1663,9 @@ public sealed class AiFacesPreparationServiceTests
         public Task<FaceIdentityTransaction> BeginFullAsync(CancellationToken ct = default)
             => Begin();
 
+        public Task<FaceIdentityTransaction> BeginForFaceKeysAsync(IReadOnlyCollection<string> faceKeys, CancellationToken ct = default)
+            => Begin();
+
         public Task DeleteByFaceKeyAsync(string faceKey, CancellationToken ct = default)
         {
             _snapshot.Identities.RemoveAll(identity => string.Equals(identity.FaceKey, faceKey, StringComparison.Ordinal));

@@ -1214,6 +1214,9 @@ public sealed class AiPersistenceServiceTests
         public Task<FaceIdentityTransaction> BeginFullAsync(CancellationToken ct = default)
             => throw new NotSupportedException();
 
+        public Task<FaceIdentityTransaction> BeginForFaceKeysAsync(IReadOnlyCollection<string> faceKeys, CancellationToken ct = default)
+            => throw new NotSupportedException();
+
         public Task DeleteByFaceKeyAsync(string faceKey, CancellationToken ct = default)
         {
             DeletedFaceKeys.Add(faceKey);
