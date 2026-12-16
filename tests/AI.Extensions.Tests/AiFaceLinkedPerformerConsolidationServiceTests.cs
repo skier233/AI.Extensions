@@ -507,6 +507,136 @@ public sealed class AiFaceLinkedPerformerConsolidationServiceTests
             result.Records.Select(static record => (record.MergedFaceId, record.TargetGainedPerformerId)).OrderByDescending(static entry => entry.TargetGainedPerformerId.HasValue).ToArray());
     }
 
+    [Fact]
+    public async Task MergeQueue_MergesAPerformerOnlyAfterNoFaceWasLinkedToItForTheQuietPeriod()
+    {
+        await using var provider = CreateProvider();
+        var jobs = new RecordingJobService();
+        var clock = new ManualClock();
+        var queue = new AiFaceLinkedPerformerMergeQueue(
+            jobs,
+            provider.GetRequiredService<AiFaceLinkedPerformerConsolidationService>(),
+            TimeSpan.FromSeconds(30),
+            () => clock.Now,
+            clock.Delay);
+
+        queue.Request(0);
+        Assert.True(queue.Pump.IsCompleted);
+
+        // A burst of links waits: nothing is merged while the user may still unlink a face linked by mistake.
+        queue.Request(1);
+        queue.Request(2);
+        await clock.WaitForDelayAsync();
+        Assert.Empty(jobs.Work);
+
+        // A further link to a waiting performer starts its wait again, so the first wait ending merges nothing.
+        clock.Advance(TimeSpan.FromSeconds(20));
+        queue.Request(1);
+        queue.Request(2);
+        clock.Advance(TimeSpan.FromSeconds(10));
+        clock.CompleteDelay();
+        await clock.WaitForDelayAsync();
+        Assert.Empty(jobs.Work);
+
+        // Once the performers have been quiet for the whole period, one job merges them all.
+        clock.Advance(TimeSpan.FromSeconds(20));
+        clock.CompleteDelay();
+        await jobs.WaitForWorkAsync(1);
+        await jobs.Work[0](new NullJobProgress(), CancellationToken.None);
+        await queue.Pump;
+        Assert.Single(jobs.Work);
+
+        // A later link starts over.
+        queue.Request(3);
+        await clock.WaitForDelayAsync();
+        clock.Advance(TimeSpan.FromSeconds(30));
+        clock.CompleteDelay();
+        await jobs.WaitForWorkAsync(2);
+    }
+
+    private sealed class ManualClock
+    {
+        private readonly Lock _lock = new();
+        private TaskCompletionSource? _pendingDelay;
+        private TaskCompletionSource _delayRequested = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public DateTimeOffset Now { get; private set; } = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+        public void Advance(TimeSpan by) => Now += by;
+
+        public Task Delay(TimeSpan wait)
+        {
+            lock (_lock)
+            {
+                _pendingDelay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _delayRequested.TrySetResult();
+                return _pendingDelay.Task;
+            }
+        }
+
+        public Task WaitForDelayAsync()
+        {
+            lock (_lock)
+            {
+                return _delayRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+        }
+
+        public void CompleteDelay()
+        {
+            lock (_lock)
+            {
+                var pending = _pendingDelay ?? throw new InvalidOperationException("No delay is pending.");
+                _pendingDelay = null;
+                _delayRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                pending.SetResult();
+            }
+        }
+    }
+
+    private sealed class RecordingJobService : Cove.Core.Interfaces.IJobService
+    {
+        public List<Func<Cove.Core.Interfaces.IJobProgress, CancellationToken, Task>> Work { get; } = [];
+
+        public string Enqueue(string type, string description, Func<Cove.Core.Interfaces.IJobProgress, CancellationToken, Task> work, bool exclusive = true)
+        {
+            lock (Work)
+            {
+                Work.Add(work);
+                return $"job-{Work.Count}";
+            }
+        }
+
+        public async Task WaitForWorkAsync(int count)
+        {
+            for (var attempt = 0; attempt < 1000; attempt++)
+            {
+                lock (Work)
+                {
+                    if (Work.Count >= count)
+                    {
+                        return;
+                    }
+                }
+
+                await Task.Delay(10);
+            }
+
+            throw new TimeoutException($"Expected {count} job(s).");
+        }
+
+        public bool Cancel(string jobId) => false;
+        public bool ReorderQueued(string jobId, string? beforeJobId) => false;
+        public Cove.Core.Interfaces.JobInfo? GetJob(string jobId) => null;
+        public IReadOnlyList<Cove.Core.Interfaces.JobInfo> GetAllJobs() => [];
+        public IReadOnlyList<Cove.Core.Interfaces.JobInfo> GetJobHistory() => [];
+    }
+
+    private sealed class NullJobProgress : Cove.Core.Interfaces.IJobProgress
+    {
+        public void Report(double progress, string? subTask = null) { }
+    }
+
     private static async Task SeedIdentitiesAsync(ServiceProvider provider, params StoredFaceIdentity[] identities)
     {
         var extensionStore = new TestExtensionStore();
