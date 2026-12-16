@@ -105,6 +105,9 @@ const DEFAULT_FACE_SETTINGS = {
   identityMatchThreshold: 0.5,
   identityAmbiguityMargin: 0.05,
   minimumVideoFacePresenceSeconds: 8,
+  linkedPerformerConsolidationSimilarityThreshold: 0.4,
+  linkedPerformerResemblanceThreshold: 0.3,
+  anchorMinimumEmbeddingNorm: 16,
   updateExistingPerformersFromMetadataServers: true,
 };
 
@@ -126,6 +129,26 @@ const FACE_SETTINGS_FIELDS = [
     label: "Minimum video presence (seconds)",
     hint: "A face must have at least this much screen time in a video to be marked present, filtering out brief mis-attributions and intro-clip cameos. Capped at half the video length for short clips; images are never gated. Set to 0 to disable.",
     step: "1",
+    max: 3600,
+  },
+  {
+    key: "linkedPerformerConsolidationSimilarityThreshold",
+    label: "Same-performer merge threshold",
+    hint: "Two faces linked to the same performer merge when their snapshots are at least this similar. Lower values merge more of a performer's looks into one face; the same person usually scores 0.4 to 0.65.",
+    step: "0.01",
+  },
+  {
+    key: "linkedPerformerResemblanceThreshold",
+    label: "Doubtful link threshold",
+    hint: "A linked face is left out of merging its performer's faces unless more than half of its snapshots are at least this similar to the performer's main face. Different people rarely score above 0.3.",
+    step: "0.01",
+  },
+  {
+    key: "anchorMinimumEmbeddingNorm",
+    label: "Minimum snapshot quality",
+    hint: "When face snapshots are rebuilt, a stored appearance can become a snapshot only when its embedding norm is at least this. Lower values admit blurred, small or turned-away faces, which resemble many people a little.",
+    step: "0.5",
+    max: 100,
   },
 ];
 
@@ -153,11 +176,13 @@ function readFaceBoolSetting(settings, camelKey, pascalKey) {
   return DEFAULT_FACE_SETTINGS[camelKey];
 }
 
+function pascalCase(key) {
+  return key.charAt(0).toUpperCase() + key.slice(1);
+}
+
 function toFaceSettingsDraft(settings) {
   return {
-    identityMatchThreshold: String(readFaceSetting(settings, "identityMatchThreshold", "IdentityMatchThreshold")),
-    identityAmbiguityMargin: String(readFaceSetting(settings, "identityAmbiguityMargin", "IdentityAmbiguityMargin")),
-    minimumVideoFacePresenceSeconds: String(readFaceSetting(settings, "minimumVideoFacePresenceSeconds", "MinimumVideoFacePresenceSeconds")),
+    ...Object.fromEntries(FACE_SETTINGS_FIELDS.map((field) => [field.key, String(readFaceSetting(settings, field.key, pascalCase(field.key)))])),
     updateExistingPerformersFromMetadataServers: readFaceBoolSetting(
       settings,
       "updateExistingPerformersFromMetadataServers",
@@ -171,7 +196,7 @@ function parseFaceSetting(value, fallback) {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
-function SettingField({ label, hint, value, step, onInput, onCommit }) {
+function SettingField({ label, hint, value, step, max, onInput, onCommit }) {
   return h("label", { className: "space-y-2 rounded-xl border border-border bg-card p-4" }, [
     h("div", { key: "label", className: "text-sm font-medium text-foreground" }, label),
     h("p", { key: "hint", className: "text-sm text-secondary" }, hint),
@@ -179,7 +204,7 @@ function SettingField({ label, hint, value, step, onInput, onCommit }) {
       key: "input",
       type: "number",
       min: 0,
-      max: 1,
+      max: max ?? 1,
       step,
       value,
       inputMode: "decimal",
@@ -213,6 +238,8 @@ function AiFacesSettingsPanel() {
   const [statusError, setStatusError] = useState("");
   const [settings, setSettings] = useState(() => toFaceSettingsDraft());
   const [settingsLoaded, setSettingsLoaded] = useState(false);
+  // False until the stored settings have been read: a draft of defaults must never be saved over them.
+  const [settingsRead, setSettingsRead] = useState(false);
   const [settingsError, setSettingsError] = useState("");
   const [settingsSaveState, setSettingsSaveState] = useState("idle");
   const [notice, setNotice] = useState("");
@@ -237,6 +264,7 @@ function AiFacesSettingsPanel() {
     try {
       const nextSettings = await api("/settings");
       setSettings(toFaceSettingsDraft(nextSettings));
+      setSettingsRead(true);
     } catch (error) {
       setSettingsError(error instanceof Error ? error.message : "Failed to load AI.Faces clustering settings.");
     } finally {
@@ -345,24 +373,23 @@ function AiFacesSettingsPanel() {
     void persistSettings({ ...settings, [key]: checked });
   }
 
-  // Settings pages auto-save. Each field commits on blur; we PUT the full settings object built from
+  // Settings pages auto-save. Each field commits on blur; we PUT the settings shown here, built from
   // the latest draft (numbers fall back to defaults when a field is left blank/invalid).
   function commitSettings() {
     void persistSettings(settings);
   }
 
   async function persistSettings(draft) {
-    if (!settingsLoaded) {
+    if (!settingsLoaded || !settingsRead) {
       return;
     }
 
     setSettingsSaveState("saving");
     setSettingsError("");
 
+    // Only the settings shown here are sent; the server keeps every other setting as it is.
     const payload = {
-      identityMatchThreshold: parseFaceSetting(draft.identityMatchThreshold, DEFAULT_FACE_SETTINGS.identityMatchThreshold),
-      identityAmbiguityMargin: parseFaceSetting(draft.identityAmbiguityMargin, DEFAULT_FACE_SETTINGS.identityAmbiguityMargin),
-      minimumVideoFacePresenceSeconds: parseFaceSetting(draft.minimumVideoFacePresenceSeconds, DEFAULT_FACE_SETTINGS.minimumVideoFacePresenceSeconds),
+      ...Object.fromEntries(FACE_SETTINGS_FIELDS.map((field) => [field.key, parseFaceSetting(draft[field.key], DEFAULT_FACE_SETTINGS[field.key])])),
       updateExistingPerformersFromMetadataServers: draft.updateExistingPerformersFromMetadataServers === true,
     };
 
@@ -432,6 +459,7 @@ function AiFacesSettingsPanel() {
             hint: field.hint,
             value: settings[field.key],
             step: field.step,
+            max: field.max,
             onInput: (event) => handleSettingInput(field.key, event.target.value),
             onCommit: commitSettings,
           }))),
