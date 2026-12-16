@@ -5,7 +5,8 @@ namespace AI.Faces;
 
 internal sealed class AiFacesDeleteParticipant(
     IFaceIdentityStore store,
-    AiFaceIdentityExclusionStore? exclusionStore = null) : IFaceLifecycleParticipant
+    AiFaceIdentityExclusionStore? exclusionStore = null,
+    AiFaceMergeRecordStore? mergeRecordStore = null) : IFaceLifecycleParticipant
 {
     private const string FaceSourceKey = "ext:ai.faces";
 
@@ -14,6 +15,12 @@ internal sealed class AiFacesDeleteParticipant(
 
     public async Task OnDeletingAsync(Face face, CancellationToken cancellationToken = default)
     {
+        // A deleted face's merge can no longer be undone, so its record goes with it.
+        if (mergeRecordStore is not null)
+        {
+            await mergeRecordStore.DeleteAsync(face.Id, cancellationToken);
+        }
+
         if (string.IsNullOrWhiteSpace(face.PrimarySourceKey))
         {
             return;

@@ -7,6 +7,7 @@ using Cove.Core.Entities;
 using Cove.Core.Entities.Galleries.Zip;
 using Cove.Core.Interfaces;
 
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -124,11 +125,33 @@ internal sealed class AiFacesPersistenceService(IServiceScopeFactory scopeFactor
         if (mergedFaceKeyMap is { Count: > 0 })
         {
             mergeResult = await AiFacePersistedFaceMerger.ApplyAsync(
-                faceRepo, embeddingRepo, detectionRepo, segmentRepo, FaceSourceKey, mergedFaceKeyMap, ct);
+                faceRepo, embeddingRepo, detectionRepo, segmentRepo, FaceSourceKey, mergedFaceKeyMap, ct, scope.ServiceProvider.GetService<DbContext>(), "Merged during an AI run");
             foreach (var faceId in mergeResult.AffectedFaceIds)
                 affectedFaceIds.Add(faceId);
             if (mergeResult.MergedPersistedFaceCount > 0)
                 await faceRepo.SaveChangesAsync(ct);
+        }
+
+        // Apply the performer of any already-linked face that now appears on this host, and remove the
+        // performer contributed by faces that no longer appear here after a re-run. The steps above
+        // (re)write this host's face appearances but otherwise never touch host performer assignments,
+        // so without this a video/image that matches an existing linked face never gets the performer.
+        var notes = new List<string>();
+
+        // A merge that involved a linked face changes which face accounts for a performer on the other
+        // videos and images the merged face appeared on, not just this run's host; and what the merge moved
+        // is kept so it can be undone. Neither depends on this host's own propagation below.
+        if (mergeResult is not null)
+        {
+            try
+            {
+                await AiFacePersistedFaceMerger.CompleteAsync(scope.ServiceProvider, mergeResult);
+                await faceRepo.SaveChangesAsync(CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                notes.Add($"AI.Faces merged faces but could not bring the performers on their other videos and images in line: {ex.Message}");
+            }
         }
 
         if (affectedFaceIds.Count > 0)
@@ -137,11 +160,6 @@ internal sealed class AiFacesPersistenceService(IServiceScopeFactory scopeFactor
             await faceRepo.SaveChangesAsync(ct);
         }
 
-        // Apply the performer of any already-linked face that now appears on this host, and remove the
-        // performer contributed by faces that no longer appear here after a re-run. The steps above
-        // (re)write this host's face appearances but otherwise never touch host performer assignments,
-        // so without this a video/image that matches an existing linked face never gets the performer.
-        var notes = new List<string>();
         var propagation = scope.ServiceProvider.GetService<IFacePerformerPropagationService>();
         if (propagation is not null)
         {
@@ -151,16 +169,6 @@ internal sealed class AiFacesPersistenceService(IServiceScopeFactory scopeFactor
             try
             {
                 await propagation.ReconcileHostAsync(appearanceHostType, hostEntityId, ct);
-
-                // A merge that transferred a performer onto its target face must propagate that
-                // performer to every host the target now appears on, not just this run's host.
-                if (mergeResult is { RelinkedTargetFaceIds.Count: > 0 })
-                {
-                    var mergedHosts = await faceRepo.FindAppearancesAsync(
-                        new FaceAppearanceFilter { FaceIds = mergeResult.RelinkedTargetFaceIds.Distinct().ToArray() }, ct);
-                    foreach (var hostGroup in mergedHosts.GroupBy(static appearance => (appearance.HostType, appearance.HostId)))
-                        await propagation.ReconcileHostAsync(hostGroup.Key.HostType, hostGroup.Key.HostId, ct);
-                }
 
                 await faceRepo.SaveChangesAsync(ct);
             }
