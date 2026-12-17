@@ -1,4 +1,7 @@
+using System.Text.Json;
+using IExtensionStore = Cove.Plugins.IExtensionStore;
 using Cove.Core.Interfaces;
+using Microsoft.Extensions.Logging;
 
 namespace AI.Faces;
 
@@ -13,8 +16,7 @@ namespace AI.Faces;
 /// of links into one merge instead of one per link.
 ///
 /// One job runs at a time and works through the performers that are due, one after another, so two merges of the
-/// same performer never overlap. Performers still waiting when Cove stops are not merged; the next link to them,
-/// or the merge task, picks them up.
+/// same performer never overlap. Pending checks survive restart and receive a fresh quiet period.
 /// </summary>
 internal sealed class AiFaceLinkedPerformerMergeQueue : IFaceConsolidationStatusProvider
 {
@@ -22,6 +24,7 @@ internal sealed class AiFaceLinkedPerformerMergeQueue : IFaceConsolidationStatus
 
     public static readonly TimeSpan DefaultQuietPeriod = TimeSpan.FromSeconds(30);
 
+    private readonly ILogger<AiFaceLinkedPerformerMergeQueue>? _logger;
     private readonly IJobService _jobService;
     private readonly AiFaceLinkedPerformerConsolidationService _consolidationService;
     private readonly TimeSpan _quietPeriod;
@@ -49,9 +52,11 @@ internal sealed class AiFaceLinkedPerformerMergeQueue : IFaceConsolidationStatus
         }
     }
 
-    public AiFaceLinkedPerformerMergeQueue(IJobService jobService, AiFaceLinkedPerformerConsolidationService consolidationService)
+    public AiFaceLinkedPerformerMergeQueue(IJobService jobService, AiFaceLinkedPerformerConsolidationService consolidationService,
+        ILogger<AiFaceLinkedPerformerMergeQueue> logger)
         : this(jobService, consolidationService, DefaultQuietPeriod, static () => DateTimeOffset.UtcNow, static wait => Task.Delay(wait))
     {
+        _logger = logger;
     }
 
     // For tests, which supply the clock.
@@ -72,29 +77,122 @@ internal sealed class AiFaceLinkedPerformerMergeQueue : IFaceConsolidationStatus
     /// <summary>The background loop that waits out quiet periods and starts jobs; completed when nothing is waiting.</summary>
     internal Task Pump { get; private set; } = Task.CompletedTask;
 
-    public void Request(int performerId)
+    // Only waiting performers survive restart. Start a fresh quiet period on activation
+    // and reload the current links and exclusions when the check actually runs.
+    private const string PendingKey = "pending-linked-performer-checks";
+    private readonly SemaphoreSlim _changes = new(1, 1);
+    private readonly CancellationTokenSource _stop = new();
+    private IExtensionStore? _store;
+
+    public async Task RestoreAsync(IExtensionStore store, CancellationToken ct = default)
+    {
+        await _changes.WaitAsync(ct);
+        try
+        {
+            _store = store;
+            var json = await store.GetAsync(PendingKey, ct);
+            if (json is null)
+                return;
+
+            var ids = JsonSerializer.Deserialize<int[]>(json) ?? [];
+            lock (_lock)
+            {
+                foreach (var id in ids.Where(id => id > 0))
+                    _dueByPerformerId[id] = _now() + _quietPeriod;
+                StartPump();
+            }
+        }
+        catch (JsonException ex)
+        {
+            _logger?.LogWarning(ex, "Skipped unreadable pending face checks. Run the linked face merge task to check them again.");
+        }
+        finally
+        {
+            _changes.Release();
+        }
+    }
+
+    public async Task StopAsync(CancellationToken ct = default)
+    {
+        await _changes.WaitAsync(ct);
+        try
+        {
+            _stop.Cancel();
+        }
+        finally
+        {
+            _changes.Release();
+        }
+        await Pump.WaitAsync(ct);
+    }
+
+    public async Task RequestAsync(int performerId)
     {
         if (performerId <= 0)
-        {
             return;
-        }
 
-        lock (_lock)
+        await _changes.WaitAsync();
+        try
         {
-            // A further link to a waiting performer starts its quiet period again.
-            _dueByPerformerId[performerId] = _now() + _quietPeriod;
-            if (_pumping)
-            {
+            if (_stop.IsCancellationRequested)
                 return;
+
+            // Repeated links only reset the clock. The stored set is unchanged.
+            if (!_dueByPerformerId.ContainsKey(performerId) && _store != null)
+                await _store.SetAsync(PendingKey, JsonSerializer.Serialize(_dueByPerformerId.Keys.Append(performerId)));
+
+            lock (_lock)
+            {
+                _dueByPerformerId[performerId] = _now() + _quietPeriod;
+                StartPump();
             }
+        }
+        finally
+        {
+            _changes.Release();
+        }
+    }
 
-            _pumping = true;
+    private void StartPump()
+    {
+        if (_pumping || _dueByPerformerId.Count == 0)
+            return;
+        _pumping = true;
+        // Never inherit a reviewer's media visibility or record the link request as the job retry.
+        Pump = AiFacesTaskContext.RunWithoutCallerAsync(PumpAsync);
+    }
 
-            // The event arrives on the linking user's request. A job started there would run with that user's read
-            // scopes, so a merge would leave behind the evidence on media the user cannot see, and the job would
-            // record the link request as its own retry. Starting from a clean execution context avoids both: the
-            // job runs with no principal and has no request to replay.
-            Pump = AiFacesTaskContext.RunWithoutCallerAsync(PumpAsync);
+    private async Task<int?> TakeDueAsync()
+    {
+        await _changes.WaitAsync();
+        try
+        {
+            if (_stop.IsCancellationRequested)
+                return null;
+            var now = _now();
+            var id = _dueByPerformerId.FirstOrDefault(entry => entry.Value <= now).Key;
+            if (id == 0)
+                return null;
+
+            // Claim before starting. Never automatically replay a partially applied merge
+            // or an explicitly cancelled check after a restart.
+            if (_store != null)
+            {
+                if (_dueByPerformerId.Count == 1)
+                    await _store.DeleteAsync(PendingKey);
+                else
+                    await _store.SetAsync(PendingKey, JsonSerializer.Serialize(_dueByPerformerId.Keys.Where(key => key != id)));
+            }
+            lock (_lock)
+            {
+                _dueByPerformerId.Remove(id);
+                _running = id;
+            }
+            return id;
+        }
+        finally
+        {
+            _changes.Release();
         }
     }
 
@@ -107,7 +205,7 @@ internal sealed class AiFaceLinkedPerformerMergeQueue : IFaceConsolidationStatus
                 TimeSpan wait;
                 lock (_lock)
                 {
-                    if (_dueByPerformerId.Count == 0)
+                    if (_stop.IsCancellationRequested || _dueByPerformerId.Count == 0)
                     {
                         _pumping = false;
                         return;
@@ -118,7 +216,7 @@ internal sealed class AiFaceLinkedPerformerMergeQueue : IFaceConsolidationStatus
 
                 if (wait > TimeSpan.Zero)
                 {
-                    await _delay(wait);
+                    await _delay(wait).WaitAsync(_stop.Token);
                     continue;
                 }
 
@@ -128,7 +226,18 @@ internal sealed class AiFaceLinkedPerformerMergeQueue : IFaceConsolidationStatus
                     "AI Faces: Merge newly linked faces",
                     (progress, ct) => MergeDuePerformersAsync(progress, finished, ct),
                     exclusive: false);
-                await finished.Task;
+                try
+                {
+                    await finished.Task.WaitAsync(_stop.Token);
+                }
+                catch (OperationCanceledException) when (_stop.IsCancellationRequested)
+                {
+                    // A queued job may never start during shutdown. Wait only for active work.
+                    lock (_lock)
+                        if (_running is null)
+                            return;
+                    await finished.Task;
+                }
             }
         }
         catch
@@ -151,18 +260,18 @@ internal sealed class AiFaceLinkedPerformerMergeQueue : IFaceConsolidationStatus
             while (true)
             {
                 int performerId;
-                lock (_lock)
+                try
                 {
-                    var now = _now();
-                    var due = _dueByPerformerId.Where(entry => entry.Value <= now).Select(static entry => (int?)entry.Key).FirstOrDefault();
-                    if (due is null)
-                    {
+                    if (await TakeDueAsync() is not int due)
                         return;
-                    }
-
-                    performerId = due.Value;
-                    _dueByPerformerId.Remove(performerId);
-                    _running = performerId;
+                    performerId = due;
+                }
+                catch (Exception ex)
+                {
+                    // A failed store write leaves the check pending. Stop the pump instead of
+                    // immediately enqueuing more jobs for the same overdue performer.
+                    finished.TrySetException(ex);
+                    throw;
                 }
 
                 AiFaceLinkedPerformerConsolidationResult result;

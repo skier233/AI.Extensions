@@ -521,12 +521,12 @@ public sealed class AiFaceLinkedPerformerConsolidationServiceTests
             clock.Delay);
 
         Assert.Null(queue.GetStatus(1));
-        queue.Request(0);
+        await queue.RequestAsync(0);
         Assert.True(queue.Pump.IsCompleted);
 
         // A burst of links waits: nothing is merged while the user may still unlink a face linked by mistake.
-        queue.Request(1);
-        queue.Request(2);
+        await queue.RequestAsync(1);
+        await queue.RequestAsync(2);
         await clock.WaitForDelayAsync();
         Assert.Empty(jobs.Work);
 
@@ -536,8 +536,8 @@ public sealed class AiFaceLinkedPerformerConsolidationServiceTests
 
         // A further link to a waiting performer starts its wait again, so the first wait ending merges nothing.
         clock.Advance(TimeSpan.FromSeconds(20));
-        queue.Request(1);
-        queue.Request(2);
+        await queue.RequestAsync(1);
+        await queue.RequestAsync(2);
         clock.Advance(TimeSpan.FromSeconds(10));
         clock.CompleteDelay();
         await clock.WaitForDelayAsync();
@@ -557,7 +557,7 @@ public sealed class AiFaceLinkedPerformerConsolidationServiceTests
         Assert.Null(queue.GetStatus(1));
 
         // A later link starts over.
-        queue.Request(3);
+        await queue.RequestAsync(3);
         await clock.WaitForDelayAsync();
         clock.Advance(TimeSpan.FromSeconds(30));
         clock.CompleteDelay();
@@ -565,6 +565,74 @@ public sealed class AiFaceLinkedPerformerConsolidationServiceTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => jobs.Work[1](new NullJobProgress(), new CancellationToken(true)));
         await queue.Pump;
         Assert.Equal("failed", queue.GetStatus(3)?.State);
+    }
+
+    [Fact]
+    public async Task MergeQueue_LinkDuringActivationPreservesRecoveredPerformers()
+    {
+        await using var provider = CreateProvider();
+        var store = new TestExtensionStore();
+        var clock = new ManualClock();
+        var queue = new AiFaceLinkedPerformerMergeQueue(new RecordingJobService(),
+            provider.GetRequiredService<AiFaceLinkedPerformerConsolidationService>(),
+            TimeSpan.FromSeconds(30), () => clock.Now, clock.Delay);
+        await store.SetAsync("pending-linked-performer-checks", "[1]");
+        var loading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        store.WaitForRead = loading.Task;
+        var activation = queue.RestoreAsync(store);
+        var link = queue.RequestAsync(2);
+        Assert.False(link.IsCompleted);
+        loading.SetResult();
+        await Task.WhenAll(activation, link);
+        Assert.Equal("waiting", queue.GetStatus(1)?.State);
+        Assert.Equal("waiting", queue.GetStatus(2)?.State);
+        await queue.StopAsync();
+        Assert.Equal("[1,2]", await store.GetAsync("pending-linked-performer-checks"));
+    }
+
+    [Fact]
+    public async Task MergeQueue_RestoresWaitingChecksButNeverReplaysTheOldJob()
+    {
+        await using var provider = CreateProvider();
+        var store = new TestExtensionStore();
+        var jobs = new RecordingJobService();
+        var clock = new ManualClock();
+        AiFaceLinkedPerformerMergeQueue Create() => new(jobs,
+            provider.GetRequiredService<AiFaceLinkedPerformerConsolidationService>(),
+            TimeSpan.FromSeconds(30), () => clock.Now, clock.Delay);
+
+        var first = Create();
+        await first.RestoreAsync(store);
+        await first.RequestAsync(1);
+        await first.RequestAsync(1);
+        await first.RequestAsync(2);
+        await clock.WaitForDelayAsync();
+        clock.Advance(TimeSpan.FromSeconds(30));
+        clock.CompleteDelay();
+        await jobs.WaitForWorkAsync(1);
+        await first.StopAsync();
+
+        var restarted = Create();
+        await restarted.RestoreAsync(store);
+        await clock.WaitForDelayAsync();
+        Assert.Equal("waiting", restarted.GetStatus(1)?.State);
+        Assert.Equal("waiting", restarted.GetStatus(2)?.State);
+        await jobs.Work[0](new NullJobProgress(), CancellationToken.None);
+        Assert.NotEqual("completed", first.GetStatus(1)?.State);
+        Assert.Single(jobs.Work);
+        clock.Advance(TimeSpan.FromSeconds(30));
+        clock.CompleteDelay();
+        await jobs.WaitForWorkAsync(2);
+        await jobs.Work[1](new NullJobProgress(), CancellationToken.None);
+        await restarted.Pump;
+        Assert.Equal("completed", restarted.GetStatus(1)?.State);
+        Assert.Equal("completed", restarted.GetStatus(2)?.State);
+        Assert.Empty(await store.GetAllAsync());
+        await restarted.StopAsync();
+        var last = Create();
+        await last.RestoreAsync(store);
+        Assert.Null(last.GetStatus(1));
+        Assert.True(last.Pump.IsCompleted);
     }
 
     private sealed class ManualClock
@@ -754,8 +822,12 @@ public sealed class AiFaceLinkedPerformerConsolidationServiceTests
     {
         private readonly Dictionary<string, string> _values = new(StringComparer.Ordinal);
 
-        public Task<string?> GetAsync(string key, CancellationToken ct = default)
-            => Task.FromResult(_values.TryGetValue(key, out var value) ? value : null);
+        public Task WaitForRead { get; set; } = Task.CompletedTask;
+        public async Task<string?> GetAsync(string key, CancellationToken ct = default)
+        {
+            await WaitForRead;
+            return _values.GetValueOrDefault(key);
+        }
 
         public Task SetAsync(string key, string value, CancellationToken ct = default)
         {

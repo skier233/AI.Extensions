@@ -94,7 +94,7 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         services.AddSingleton<IFaceMergeUndoer, AiFaceMergeUndoService>();
     }
 
-    public override Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
+    public override async Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
     {
         _services = services;
         PublishContributions<IAiCapabilityContributor>(services);
@@ -120,8 +120,11 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         services.GetRequiredService<AiFaceIdentityExclusionStore>().Attach(Store);
         services.GetRequiredService<AiFaceDoubtfulLinkStore>().Attach(Store);
         services.GetRequiredService<AiFaceMergeRecordStore>().Attach(Store);
-        return Task.CompletedTask;
+        await services.GetRequiredService<AiFaceLinkedPerformerMergeQueue>().RestoreAsync(Store, ct);
     }
+
+    public override Task ShutdownAsync(CancellationToken ct = default)
+        => _services?.GetRequiredService<AiFaceLinkedPerformerMergeQueue>().StopAsync(ct) ?? Task.CompletedTask;
 
     protected override void DefineEventHandlers()
         => OnEvent(PerformerFacesLinkedEvent, OnPerformerFacesLinkedAsync);
@@ -130,7 +133,7 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
     {
         if (string.Equals(evt.EntityType, "performer", StringComparison.OrdinalIgnoreCase))
         {
-            _services?.GetRequiredService<AiFaceLinkedPerformerMergeQueue>().Request(evt.EntityId);
+            return _services?.GetRequiredService<AiFaceLinkedPerformerMergeQueue>().RequestAsync(evt.EntityId) ?? Task.CompletedTask;
         }
 
         return Task.CompletedTask;
