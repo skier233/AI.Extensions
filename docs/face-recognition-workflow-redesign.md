@@ -1,5 +1,7 @@
 # AI.Faces Recognition Workflow Redesign
 
+> This document records earlier design work. For the current rules and procedures, see the [AI.Faces technical reference](ai-faces-reference.md).
+
 ## Problem
 
 The current AI.Faces pipeline creates too many global face identities from one video asset. A scene with two real performers can end up with dozens of visible `Face` rows because the pipeline treats short visual fragments as independent people.

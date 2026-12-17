@@ -38,6 +38,10 @@ Every extension also ships an in-app guide. After installing one, open the **?**
 
 ---
 
+## Technical reference
+
+[AI.Faces technical reference](docs/ai-faces-reference.md) covers face analysis, review thresholds, merge checks and recovery jobs.
+
 ## A quick tour
 
 - **Faces** — After a run, open the **Faces** page. Each tile is one person; link them to performers with one click, or **Compare** side by side first. Import a free **SAIE reference pack** to have known performers suggested automatically — [browse face packs](https://github.com/skier233/nsfw_ai_model_server/wiki/AI-Models#face-packs).

@@ -1,5 +1,7 @@
 # Faces UX Tech Plan — Closing the Gap vs `stash-ai-server`
 
+> This document records earlier design work. For the current rules and procedures, see the [AI.Faces technical reference](ai-faces-reference.md).
+
 > **Purpose.** A self-contained, agent-implementable plan that closes the known UX and storage gaps in the new Cove faces stack vs. the legacy `stash-ai-server` / `skier_aitagging` implementation. This now includes the 13 user-reported items, the detection-retention correction, and additional workflow gaps found during a second review.
 >
 > **Audience.** A focused implementation agent. Read §0 first, then pick items in the suggested order from §15.
