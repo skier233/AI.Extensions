@@ -520,6 +520,7 @@ public sealed class AiFaceLinkedPerformerConsolidationServiceTests
             () => clock.Now,
             clock.Delay);
 
+        Assert.Null(queue.GetStatus(1));
         queue.Request(0);
         Assert.True(queue.Pump.IsCompleted);
 
@@ -528,6 +529,10 @@ public sealed class AiFaceLinkedPerformerConsolidationServiceTests
         queue.Request(2);
         await clock.WaitForDelayAsync();
         Assert.Empty(jobs.Work);
+
+        Assert.Equal("waiting", queue.GetStatus(1)?.State);
+        Assert.Equal(30, queue.GetStatus(1)?.QuietSeconds);
+        Assert.Null(queue.GetStatus(3));
 
         // A further link to a waiting performer starts its wait again, so the first wait ending merges nothing.
         clock.Advance(TimeSpan.FromSeconds(20));
@@ -546,12 +551,20 @@ public sealed class AiFaceLinkedPerformerConsolidationServiceTests
         await queue.Pump;
         Assert.Single(jobs.Work);
 
+        Assert.Equal("completed", queue.GetStatus(1)?.State);
+        Assert.Equal("completed", queue.GetStatus(2)?.State);
+        clock.Advance(TimeSpan.FromMinutes(6));
+        Assert.Null(queue.GetStatus(1));
+
         // A later link starts over.
         queue.Request(3);
         await clock.WaitForDelayAsync();
         clock.Advance(TimeSpan.FromSeconds(30));
         clock.CompleteDelay();
         await jobs.WaitForWorkAsync(2);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => jobs.Work[1](new NullJobProgress(), new CancellationToken(true)));
+        await queue.Pump;
+        Assert.Equal("failed", queue.GetStatus(3)?.State);
     }
 
     private sealed class ManualClock

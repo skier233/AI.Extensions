@@ -69,6 +69,7 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         services.AddSingleton<AiFaceIdentityWorkGate>();
         services.AddSingleton<AiFaceLinkedPerformerConsolidationService>();
         services.AddSingleton<AiFaceLinkedPerformerMergeQueue>();
+        services.AddSingleton<IFaceConsolidationStatusProvider>(sp => sp.GetRequiredService<AiFaceLinkedPerformerMergeQueue>());
         services.AddSingleton<AiFaceAnchorRebuildService>();
         services.AddSingleton(static services => new AiFacePreparationService(
             services.GetRequiredService<IFaceIdentityStore>(),
@@ -107,6 +108,7 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         // FacesController at /api/faces/..., so its UI never has to know which extension provides it.
         PublishContributions<IFaceOccurrenceEditor>(services);
         PublishContributions<IFaceMergeUndoer>(services);
+        PublishContributions<IFaceConsolidationStatusProvider>(services);
         services.GetRequiredService<StoreBackedFaceIdentityStateStore>().Attach(Store);
         services.GetRequiredService<StoreBackedAiFacesSettingsStore>().Attach(Store);
         AiFacesSettingsRuntime.Attach(services.GetRequiredService<IAiFacesSettingsStore>());

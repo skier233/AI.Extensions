@@ -4,7 +4,7 @@ namespace AI.Faces;
 
 /// <summary>
 /// Merges a performer's linked faces in the background after a user links faces to that performer, so a batch of
-/// similar faces linked from the Similar Faces list ends up as one face instead of one per link.
+/// reviewed faces can be consolidated when the evidence supports it.
 ///
 /// A performer is merged only once no face has been linked to it for <see cref="DefaultQuietPeriod"/>. A merge
 /// cannot be taken back by unlinking: the merged face's appearances are then part of the performer's main face.
@@ -16,7 +16,7 @@ namespace AI.Faces;
 /// same performer never overlap. Performers still waiting when Cove stops are not merged; the next link to them,
 /// or the merge task, picks them up.
 /// </summary>
-internal sealed class AiFaceLinkedPerformerMergeQueue
+internal sealed class AiFaceLinkedPerformerMergeQueue : IFaceConsolidationStatusProvider
 {
     public const string JobType = "ai-faces-merge-linked";
 
@@ -31,6 +31,23 @@ internal sealed class AiFaceLinkedPerformerMergeQueue
     private readonly Lock _lock = new();
     private readonly Dictionary<int, DateTimeOffset> _dueByPerformerId = [];
     private bool _pumping;
+    private int? _running;
+    private readonly Queue<(int PerformerId, DateTimeOffset At, FaceConsolidationStatus Status)> _recent = new();
+
+    public FaceConsolidationStatus? GetStatus(int performerId)
+    {
+        lock (_lock)
+        {
+            // A new link during a check takes precedence over that check's eventual result.
+            if (_dueByPerformerId.ContainsKey(performerId))
+                return _pumping ? new("waiting", QuietSeconds: (int)_quietPeriod.TotalSeconds) : new("failed");
+            if (_running == performerId)
+                return new("running");
+
+            var cutoff = _now() - TimeSpan.FromMinutes(5);
+            return _recent.LastOrDefault(item => item.PerformerId == performerId && item.At > cutoff).Status;
+        }
+    }
 
     public AiFaceLinkedPerformerMergeQueue(IJobService jobService, AiFaceLinkedPerformerConsolidationService consolidationService)
         : this(jobService, consolidationService, DefaultQuietPeriod, static () => DateTimeOffset.UtcNow, static wait => Task.Delay(wait))
@@ -145,9 +162,27 @@ internal sealed class AiFaceLinkedPerformerMergeQueue
 
                     performerId = due.Value;
                     _dueByPerformerId.Remove(performerId);
+                    _running = performerId;
                 }
 
-                var result = await _consolidationService.ConsolidatePerformerAsync(performerId, ct);
+                AiFaceLinkedPerformerConsolidationResult result;
+                var status = new FaceConsolidationStatus("failed");
+                try
+                {
+                    result = await _consolidationService.ConsolidatePerformerAsync(performerId, ct);
+                    status = new("completed", Merged: result.MergedPersistedFaceCount > 0,
+                        KeptForReview: result.UnmergedForReviewFaceCount > 0);
+                }
+                finally
+                {
+                    lock (_lock)
+                    {
+                        _running = null;
+                        _recent.Enqueue((performerId, _now(), status));
+                        if (_recent.Count > 256)
+                            _recent.Dequeue();
+                    }
+                }
                 performers++;
                 mergedFaces += result.MergedPersistedFaceCount;
                 leftOut += result.UnmergedForReviewFaceCount;
