@@ -105,6 +105,20 @@ public sealed class AiFaceReviewEvidenceTests
         Assert.False((await Compare())[candidate.Id].SharesMedia);
         Assert.Empty(await AiFaceReviewEvidenceProvider.CompareAsync(db, target.Id, 2, [candidate.Id], 16,
             new HashSet<string>(), AiFaceIdentityExclusions.Empty, default));
+        // Track keys can repeat when a path is reused. One vector cannot cover both appearances.
+        var secondRun = new FaceAppearance
+        {
+            FaceId = candidate.Id, HostId = 99, HostType = FaceAppearanceHostType.Image, SourceKey = "ext:ai.faces",
+            SourceRunId = "other-run", Payload = JsonSerializer.SerializeToDocument(new { assetId = "new", trackKey = "track" }),
+        };
+        db.Add(secondRun);
+        await db.SaveChangesAsync();
+        Assert.Empty(await Compare());
+        secondRun.SourceRunId = null;
+        await db.SaveChangesAsync();
+        Assert.Empty(await Compare());
+        db.Remove(secondRun);
+        await db.SaveChangesAsync();
         var moved = await db.Embeddings.FirstAsync(e => e.HostId == confirmed.Id);
         var original = moved.Meta;
         moved.Meta = JsonSerializer.SerializeToDocument(new

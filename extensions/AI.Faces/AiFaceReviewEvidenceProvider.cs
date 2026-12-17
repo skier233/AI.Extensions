@@ -68,13 +68,12 @@ internal sealed class AiFaceReviewEvidenceProvider(IServiceScopeFactory scopes) 
             .SelectMany(group => group.Select(h => h.FaceId)).ToHashSet();
 
         var wanted = origins.Select(pair => pair.Host).Concat(eligible).Distinct().ToArray();
-        var tracks = new HashSet<(int FaceId, string Asset, string Track)>();
+        var tracks = new HashSet<(int FaceId, string? Run, string Asset, string Track)>();
         await foreach (var a in db.Set<FaceAppearance>().AsNoTracking().Where(a => wanted.Contains(a.FaceId))
-            .Select(a => new { a.FaceId, a.SourceKey, a.Payload }).AsAsyncEnumerable().WithCancellation(ct))
+            .Select(a => new { a.FaceId, a.SourceRunId, a.SourceKey, a.Payload }).AsAsyncEnumerable().WithCancellation(ct))
         {
-            if (a.SourceKey == "ext:ai.faces" && Text(a.Payload, "assetId") is { } asset && Text(a.Payload, "trackKey") is { } track)
-                tracks.Add((a.FaceId, asset, track));
-            else
+            if (a.SourceKey != "ext:ai.faces" || Text(a.Payload, "assetId") is not { } asset || Text(a.Payload, "trackKey") is not { } track
+                || !tracks.Add((a.FaceId, a.SourceRunId, asset, track)))
                 eligible.Remove(a.FaceId);
         }
 
@@ -87,7 +86,7 @@ internal sealed class AiFaceReviewEvidenceProvider(IServiceScopeFactory scopes) 
             var asset = Text(e.Meta, "assetId");
             var track = Text(e.Meta, "trackKey");
             var norm = AiFaceAnchorRebuildService.ReadNorm(e.Meta);
-            if (asset == null || track == null || !tracks.Contains((e.HostId, asset, track))
+            if (asset == null || track == null || !tracks.Contains((e.HostId, e.SourceRunId, asset, track))
                 || !double.IsFinite(norm) || norm < minimumNorm || Normalize(e, asset) is not { } sample)
             {
                 eligible.Remove(e.HostId);
@@ -101,7 +100,7 @@ internal sealed class AiFaceReviewEvidenceProvider(IServiceScopeFactory scopes) 
             }
             else if (eligible.Contains(e.HostId))
             {
-                tracks.Remove((e.HostId, asset, track));
+                tracks.Remove((e.HostId, e.SourceRunId, asset, track));
                 if (!observations.TryGetValue(e.HostId, out var list))
                     observations[e.HostId] = list = [];
                 list.Add(sample);
