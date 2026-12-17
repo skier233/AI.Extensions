@@ -96,24 +96,19 @@ internal sealed class AiFacesPersistenceService(IServiceScopeFactory scopeFactor
         foreach (var segment in batch.Segments) { var id = ResolveFaceId(facesByKey, segment.RefKey); if (id > 0) affectedFaceIds.Add(id); }
         foreach (var embedding in batch.Embeddings) { var id = ResolveFaceId(facesByKey, embedding.HostRefKey); if (id > 0) affectedFaceIds.Add(id); }
 
-        var faceEmbeddings = affectedFaceIds.Count == 0
-            ? (IReadOnlyList<Embedding>)[]
-            : await embeddingRepo.FindAsync(new EmbeddingFilter
-            {
-                HostType = EmbeddingHostType.Face, HostIds = affectedFaceIds.ToArray(), SourceKey = FaceSourceKey,
-            }, ct);
-
-        // Embeddings are stored on the identity, not the media host. Replacing the whole
-        // identity would erase evidence for every other appearance. Include the previous
-        // asset ID when a file has moved since its last analysis.
-        static string? AssetId(JsonDocument? metadata) =>
-            metadata?.RootElement is { ValueKind: JsonValueKind.Object } root
-                && root.TryGetProperty("assetId", out var asset) && asset.ValueKind == JsonValueKind.String
-                ? asset.GetString() : null;
-
-        var replacedAssets = existingAppearances.Select(a => AssetId(a.Payload))
-            .Append(request.Context.AssetId).Where(id => !string.IsNullOrWhiteSpace(id)).ToHashSet(StringComparer.Ordinal);
-        var existingEmbeddings = faceEmbeddings.Where(e => replacedAssets.Contains(AssetId(e.Meta))).ToList();
+        // Embeddings live on a face, but the analysis run identifies the media item that
+        // produced them. Asset paths can change or be reused by an unrelated host. Leave
+        // legacy vectors with no attributable run alone rather than guessing by path.
+        var replacedRuns = existingAppearances.Select(a => a.SourceRunId)
+            .Concat(existingDetections.Select(d => d.SourceRunId))
+            .Concat(existingSegments.Select(s => s.SourceRunId))
+            .Append(request.Context.RunId)
+            .Where(run => !string.IsNullOrWhiteSpace(run)).Distinct().ToArray();
+        var db = scope.ServiceProvider.GetRequiredService<DbContext>();
+        var existingEmbeddings = await db.Set<Embedding>().AsNoTracking()
+            .Where(e => e.HostType == EmbeddingHostType.Face && e.SourceKey == FaceSourceKey
+                && affectedFaceIds.Contains(e.HostId) && e.SourceRunId != null && replacedRuns.Contains(e.SourceRunId))
+            .ToListAsync(ct);
 
         detectionRepo.RemoveRange(existingDetections);
         segmentRepo.RemoveRange(existingSegments);
@@ -137,7 +132,7 @@ internal sealed class AiFacesPersistenceService(IServiceScopeFactory scopeFactor
         if (mergedFaceKeyMap is { Count: > 0 })
         {
             mergeResult = await AiFacePersistedFaceMerger.ApplyAsync(
-                faceRepo, embeddingRepo, detectionRepo, segmentRepo, FaceSourceKey, mergedFaceKeyMap, ct, scope.ServiceProvider.GetService<DbContext>(), "Merged during an AI run");
+                faceRepo, embeddingRepo, detectionRepo, segmentRepo, FaceSourceKey, mergedFaceKeyMap, ct, db, "Merged during an AI run");
             foreach (var faceId in mergeResult.AffectedFaceIds)
                 affectedFaceIds.Add(faceId);
             if (mergeResult.MergedPersistedFaceCount > 0)

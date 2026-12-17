@@ -45,7 +45,7 @@ public sealed class AiPersistenceServiceTests
         }
 
         await Analyze("first", 1, "original");
-        await Analyze("other", 2, "independent");
+        await Analyze("first", 2, "independent");
         await Analyze("renamed", 1, "replacement");
         await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
@@ -1266,6 +1266,7 @@ public sealed class AiPersistenceServiceTests
         var databaseName = $"ai-persistence-{Guid.NewGuid():N}";
         var databaseRoot = new InMemoryDatabaseRoot();
         services.AddDbContext<CoveContext>(options => options.UseInMemoryDatabase(databaseName, databaseRoot));
+        services.AddScoped<DbContext>(sp => sp.GetRequiredService<CoveContext>());
         services.AddScoped<IFaceRepository, FaceRepository>();
         services.AddScoped<IVideoRepository, VideoRepository>();
         services.AddScoped<IImageRepository, ImageRepository>();
