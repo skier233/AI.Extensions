@@ -6,6 +6,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\shared\AI.Extensions.Abstractions\AI.Extensions.Abstractions.csproj" />
+    <ProjectReference Include="../../shared/AI.Inference/AI.Inference.csproj" />
   </ItemGroup>
 
   <ItemGroup>
@@ -18,7 +19,7 @@
        that Pgvector.EntityFrameworkCore would otherwise pull in transitively (which conflicts with the
        host's EF Core 10). -->
   <ItemGroup>
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.14">
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.16">
       <ExcludeAssets>runtime</ExcludeAssets>
       <Private>false</Private>
     </PackageReference>

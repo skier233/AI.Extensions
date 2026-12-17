@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../AI.Extensions.Abstractions/AI.Extensions.Abstractions.csproj" />
+    <InternalsVisibleTo Include="AI.Core" />
+    <InternalsVisibleTo Include="AI.Faces" />
+    <InternalsVisibleTo Include="AI.Extensions.Tests" />
+  </ItemGroup>
+</Project>
