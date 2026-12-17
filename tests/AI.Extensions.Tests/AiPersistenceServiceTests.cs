@@ -26,6 +26,36 @@ namespace AI.Extensions.Tests;
 public sealed class AiPersistenceServiceTests
 {
     [Fact]
+    public async Task PersistFaces_ReplacesOnlyTheAnalyzedHostsVectorsEvenWhenItsPathChanges()
+    {
+        await using var provider = CreateProvider();
+        var service = new AiFacesPersistenceService(provider.GetRequiredService<IServiceScopeFactory>());
+
+        async Task Analyze(string asset, int id, string run, bool detected = true)
+        {
+            var batch = new AiPreparedArtifactBatch();
+            if (detected)
+            {
+                batch.Faces.Add(new AiPreparedFaceIdentity("face-1", "ext:ai.faces", IsProvisional: false));
+                batch.FaceAppearances.Add(new AiPreparedFaceAppearance(asset, "ext:ai.faces", 1, 1, RefKind: "face", RefKey: "face-1"));
+                batch.Embeddings.Add(new AiPreparedEmbedding(asset, "ext:ai.faces", "face.embed.v1", "face.v1",
+                    "Face", false, [1f, 0f], 20, HostRefKind: "face", HostRefKey: "face-1"));
+            }
+            await service.PersistAsync(CreateRequest(AiMediaKinds.Image, asset, "image", id, run), batch);
+        }
+
+        await Analyze("first", 1, "original");
+        await Analyze("other", 2, "independent");
+        await Analyze("renamed", 1, "replacement");
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        Assert.Equal(["independent", "replacement"], await db.Embeddings.OrderBy(e => e.Id).Select(e => e.SourceRunId!).ToArrayAsync());
+
+        await Analyze("renamed", 1, "empty", detected: false);
+        Assert.Equal("independent", (await db.Embeddings.SingleAsync()).SourceRunId);
+    }
+
+    [Fact]
     public async Task PersistFaces_WritesFaceDetectionsSegmentsAndEmbeddings()
     {
         await using var provider = CreateProvider();

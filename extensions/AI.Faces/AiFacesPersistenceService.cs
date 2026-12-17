@@ -96,12 +96,24 @@ internal sealed class AiFacesPersistenceService(IServiceScopeFactory scopeFactor
         foreach (var segment in batch.Segments) { var id = ResolveFaceId(facesByKey, segment.RefKey); if (id > 0) affectedFaceIds.Add(id); }
         foreach (var embedding in batch.Embeddings) { var id = ResolveFaceId(facesByKey, embedding.HostRefKey); if (id > 0) affectedFaceIds.Add(id); }
 
-        var existingEmbeddings = affectedFaceIds.Count == 0
+        var faceEmbeddings = affectedFaceIds.Count == 0
             ? (IReadOnlyList<Embedding>)[]
             : await embeddingRepo.FindAsync(new EmbeddingFilter
             {
                 HostType = EmbeddingHostType.Face, HostIds = affectedFaceIds.ToArray(), SourceKey = FaceSourceKey,
             }, ct);
+
+        // Embeddings are stored on the identity, not the media host. Replacing the whole
+        // identity would erase evidence for every other appearance. Include the previous
+        // asset ID when a file has moved since its last analysis.
+        static string? AssetId(JsonDocument? metadata) =>
+            metadata?.RootElement is { ValueKind: JsonValueKind.Object } root
+                && root.TryGetProperty("assetId", out var asset) && asset.ValueKind == JsonValueKind.String
+                ? asset.GetString() : null;
+
+        var replacedAssets = existingAppearances.Select(a => AssetId(a.Payload))
+            .Append(request.Context.AssetId).Where(id => !string.IsNullOrWhiteSpace(id)).ToHashSet(StringComparer.Ordinal);
+        var existingEmbeddings = faceEmbeddings.Where(e => replacedAssets.Contains(AssetId(e.Meta))).ToList();
 
         detectionRepo.RemoveRange(existingDetections);
         segmentRepo.RemoveRange(existingSegments);
