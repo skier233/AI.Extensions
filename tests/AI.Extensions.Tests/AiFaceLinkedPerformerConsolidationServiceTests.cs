@@ -15,6 +15,94 @@ namespace AI.Extensions.Tests;
 public sealed class AiFaceLinkedPerformerConsolidationServiceTests
 {
     [Fact]
+    public async Task HeldReview_RequiresIndependentFilesAndRechecksOnlyTheConfirmedPair()
+    {
+        await using var provider = CreateProvider();
+        float[] vector = new float[512];
+        vector[0] = 1;
+        await SeedIdentitiesAsync(provider, Identity("main", vector, 40), Identity("held", vector), Identity("other", vector, 65));
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        var performer = new Performer { Name = "Performer" };
+        var main = new Face { PrimarySourceKey = "main", Performer = performer };
+        var held = new Face { PrimarySourceKey = "held", Performer = performer };
+        var other = new Face { PrimarySourceKey = "other", Performer = performer };
+        db.AddRange(main, held, other);
+        await db.SaveChangesAsync();
+        var service = provider.GetRequiredService<AiFaceLinkedPerformerConsolidationService>();
+        var memory = provider.GetRequiredService<AiFaceDoubtfulLinkStore>();
+        await memory.SaveAsync(performer.Id, ["held", "other"]);
+        var hostId = 0;
+        void Appearance(Face face, int image, string asset, string track)
+        {
+            db.Add(new FaceAppearance
+            {
+                FaceId = face.Id, HostType = FaceAppearanceHostType.Image, HostId = image, SourceKey = "ext:ai.faces",
+                SourceRunId = "run", GroupKey = track, Payload = System.Text.Json.JsonSerializer.SerializeToDocument(new { assetId = asset, refKey = asset == "repaired" ? "borrowed" : face.PrimarySourceKey, runId = "run", trackKey = track }),
+            });
+        }
+        void Sample(string assetId, string hostRefKey = "main", bool recovered = false)
+        {
+            var track = "track-" + ++hostId;
+            if (assetId != "deleted")
+                db.Add(new Image { Id = hostId });
+            Appearance(main, hostId, assetId, track);
+            if (assetId == "shared")
+            {
+                Appearance(held, hostId, assetId, "held-track");
+                Appearance(other, hostId, assetId, "other-track");
+            }
+            var meta = new Dictionary<string, string> { ["trackKey"] = track, ["assetId"] = assetId, ["hostRefKey"] = hostRefKey, ["norm"] = "21" };
+            if (recovered) meta.Add("recovery", "repair");
+            db.Add(new Embedding
+            {
+                HostType = EmbeddingHostType.Face, HostId = main.Id, SourceRunId = "run", SourceKey = "ext:ai.faces",
+                Modality = EmbeddingModality.Face, Kind = "face.embed.v1", KindFamily = "face.v1",
+                Dim = 512, Vector = new Pgvector.Vector(vector), Meta = System.Text.Json.JsonSerializer.SerializeToDocument(meta),
+            });
+        }
+        Sample("one");
+        Sample("one");
+        Sample("deleted");
+        Sample("shared");
+        Sample("borrowed", "old-fragment");
+        Sample("repaired", recovered: true);
+        Sample("asset-held");
+        await db.SaveChangesAsync();
+        async Task<Cove.Core.Interfaces.HeldFace> Inspect() =>
+            (await service.InspectAsync(performer.Id, default)).Single(r => r.FaceId == held.Id);
+        Assert.Equal("insufficient", (await Inspect()).Reason);
+        Assert.False(await service.MergeAsync(performer.Id, held.Id, main.Id, default));
+        Sample("two", recovered: true);
+        await db.SaveChangesAsync();
+        Assert.Equal("ready", (await Inspect()).Reason);
+        Assert.Equal("direction", (await service.InspectAsync(performer.Id, default)).Single(r => r.FaceId == other.Id).Reason);
+        Assert.False(await service.MergeAsync(performer.Id, held.Id, other.Id, default));
+        var ambiguous = new Face { PrimarySourceKey = "held" };
+        db.Add(ambiguous);
+        await db.SaveChangesAsync();
+        Assert.False(await service.MergeAsync(performer.Id, held.Id, main.Id, default));
+        db.Remove(ambiguous);
+        await db.SaveChangesAsync();
+        var exclusions = provider.GetRequiredService<AiFaceIdentityExclusionStore>();
+        await exclusions.AddAsync([AiFaceIdentityExclusionPair.TryCreate("main", "held")!.Value]);
+        Assert.Equal("separated", (await Inspect()).Reason);
+        Assert.False(await service.MergeAsync(performer.Id, held.Id, main.Id, default));
+        await exclusions.RemoveAsync("held");
+        held.PerformerId = null;
+        await db.SaveChangesAsync();
+        Assert.False(await service.MergeAsync(performer.Id, held.Id, main.Id, default));
+        held.PerformerId = performer.Id;
+        await db.SaveChangesAsync();
+        Assert.True(await service.MergeAsync(performer.Id, held.Id, main.Id, default));
+        Assert.Equal("other", Assert.Single(await memory.LoadAsync(performer.Id)));
+        await db.Entry(other).ReloadAsync();
+        Assert.Null(other.MergedIntoFaceId);
+        await db.Entry(held).ReloadAsync();
+        Assert.Equal(main.Id, held.MergedIntoFaceId);
+    }
+
+    [Fact]
     public async Task ConsolidateAsync_MergesAPerformersLooseFragmentsIntoItsMainFaceOnly()
     {
         await using var provider = CreateProvider();

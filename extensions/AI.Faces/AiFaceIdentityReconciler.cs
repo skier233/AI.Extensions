@@ -273,7 +273,7 @@ internal sealed class AiFaceIdentityReconciler
            && !context.Excludes(left, right)
            && !context.LinksDifferentPerformers(left, right);
 
-    private static StoredFaceIdentity ChooseMergeTarget(StoredFaceIdentity left, StoredFaceIdentity right, AiFaceReconciliationContext context)
+    internal static StoredFaceIdentity ChooseMergeTarget(StoredFaceIdentity left, StoredFaceIdentity right, AiFaceReconciliationContext context)
     {
         if (IsPromoted(left) != IsPromoted(right))
         {

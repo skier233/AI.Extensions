@@ -29,7 +29,7 @@ internal sealed record AiFaceLinkedPerformerConsolidationResult(
 /// is probably a mislink or a mix of people, so it takes no part in the pass. At the low linked floor it
 /// would otherwise absorb the performer's genuine fragments that resemble the part of it that is them.
 /// </summary>
-internal sealed class AiFaceLinkedPerformerConsolidationService(IServiceScopeFactory scopeFactory)
+internal sealed partial class AiFaceLinkedPerformerConsolidationService(IServiceScopeFactory scopeFactory) : IHeldFaceReview
 {
     private const string FaceSourceKey = "ext:ai.faces";
 
@@ -132,7 +132,8 @@ internal sealed class AiFaceLinkedPerformerConsolidationService(IServiceScopeFac
     private async Task<(int MergedIdentities, int MergedPersistedFaces, int UnmergedForReview)?> ConsolidatePerformerPassAsync(
         int performerId,
         IReadOnlyCollection<string> linkedFaceKeys,
-        CancellationToken ct)
+        CancellationToken ct,
+        (int FaceId, int MainFaceId)? confirmation = null)
     {
         await using var scope = _scopeFactory.CreateAsyncScope();
         // No AI run decides or writes faces while this pass does, and the pass waits for the runs under way.
@@ -155,9 +156,21 @@ internal sealed class AiFaceLinkedPerformerConsolidationService(IServiceScopeFac
         // Screen first, without writing, so the merge pass below loads only the faces that resemble the
         // performer. Leaving the others out of its snapshot keeps them as they are.
         var doubtful = new HashSet<string>(rememberedDoubtful, StringComparer.Ordinal);
-        var screenedFaceKeys = linkedFaceKeys.Where(key => !rememberedDoubtful.Contains(key)).ToArray();
-        await using (var screening = await store.BeginForFaceKeysAsync(screenedFaceKeys, ct))
+        ReviewPair? pair = null;
+        if (confirmation is { } selected)
         {
+            // Recompute under the merge gate. Never widen a confirmation to another face or target.
+            pair = (await InspectPairsAsync(scope.ServiceProvider, performerId, linkedFaceKeys, ct))
+                .SingleOrDefault(p => p.Evidence.FaceId == selected.FaceId && p.Evidence.MainFaceId == selected.MainFaceId
+                    && p.Evidence.Reason == "ready");
+            if (pair is null)
+                return null;
+        }
+
+        var screenedFaceKeys = linkedFaceKeys.Where(key => !rememberedDoubtful.Contains(key)).ToArray();
+        if (pair is null)
+        {
+            await using var screening = await store.BeginForFaceKeysAsync(screenedFaceKeys, ct);
             doubtful.UnionWith(FindDoubtfulLinks(screening.Snapshot.Identities, settings.LinkedPerformerResemblanceThreshold));
             doubtful.UnionWith(await FindDoubtfulLinksWithoutIdentityAsync(
                 scope.ServiceProvider,
@@ -168,12 +181,12 @@ internal sealed class AiFaceLinkedPerformerConsolidationService(IServiceScopeFac
                 ct));
         }
 
-        if (doubtfulLinkStore is not null)
+        if (pair is null && doubtfulLinkStore is not null)
         {
             await doubtfulLinkStore.SaveAsync(performerId, doubtful, ct);
         }
 
-        var faceKeys = linkedFaceKeys.Where(key => !doubtful.Contains(key)).ToArray();
+        string[] faceKeys = pair is null ? linkedFaceKeys.Where(key => !doubtful.Contains(key)).ToArray() : [pair.MainKey!, pair.Key];
         if (faceKeys.Length < 2)
         {
             return (0, 0, doubtful.Count);
@@ -207,6 +220,9 @@ internal sealed class AiFaceLinkedPerformerConsolidationService(IServiceScopeFac
                 mergedFaceKeyMap[duplicate] = target;
             }
 
+            if (pair is not null && (mergedFaceKeyMap.Count != 1 || mergedFaceKeyMap.GetValueOrDefault(pair.Key) != pair.MainKey))
+                return null;
+
             // A linked face with no identity has no snapshots, so nothing can ever be matched or merged
             // into it; moves made before they created identities left such faces behind. The link says who
             // it is, and the screen above already left out those whose stored appearances mostly show
@@ -215,7 +231,7 @@ internal sealed class AiFaceLinkedPerformerConsolidationService(IServiceScopeFac
                 .OrderByDescending(static identity => identity.ObservationCount)
                 .Select(static identity => identity.FaceKey)
                 .FirstOrDefault();
-            if (mainFaceKey is not null)
+            if (pair is null && mainFaceKey is not null)
             {
                 var missing = faceKeys.Where(key => !keysWithIdentity.Contains(key)).ToArray();
                 var ownedKeys = missing.Length == 0 ? [] : await scope.ServiceProvider.GetRequiredService<DbContext>().Set<Face>()
@@ -261,7 +277,8 @@ internal sealed class AiFaceLinkedPerformerConsolidationService(IServiceScopeFac
             mergedFaceKeyMap,
             ct,
             scope.ServiceProvider.GetService<DbContext>(),
-            "Merged with the other faces of its performer");
+            "Merged with the other faces of its performer",
+            pair is null ? null : (pair.Evidence.FaceId, pair.Evidence.MainFaceId!.Value, performerId));
         await faceRepo.SaveChangesAsync(ct);
         try
         {
@@ -281,6 +298,12 @@ internal sealed class AiFaceLinkedPerformerConsolidationService(IServiceScopeFac
         {
             await AiFacesPersistenceService.RefreshFaceStatsAsync(faceRepo, detectionRepo, mergeResult.AffectedFaceIds, ct);
             await faceRepo.SaveChangesAsync(ct);
+        }
+
+        if (pair is not null && doubtfulLinkStore is not null && mergeResult.MergedPersistedFaceCount == 1)
+        {
+            doubtful.Remove(pair.Key);
+            await doubtfulLinkStore.SaveAsync(performerId, doubtful, ct);
         }
 
         return (report.MergedIdentityCount, mergeResult.MergedPersistedFaceCount, doubtful.Count);

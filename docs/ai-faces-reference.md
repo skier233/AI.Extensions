@@ -221,6 +221,8 @@ The identity with the most observations supplies the main snapshots. For each ot
 
 The extension keeps doubtful links separate and remembers them while the performer link remains. A later merge can add snapshots to the main identity. Those snapshots cannot clear an earlier doubtful decision.
 
+**Review Faces → Held apart** checks a selected performer on demand. A reviewer can confirm one merge when the normal resemblance and pair checks pass, the larger reference remains the target and at least two other files independently support the match. The checks compare the original main face key, run, track and asset on existing appearances against the embedding metadata. This permits evidence restored from its original track. Shared media and samples from absorbed faces cannot supply that independent support. Confirmation checks the pair again under the merge lock and respects recorded separations. It does not submit a library job.
+
 ### Limits of the link check
 
 The check needs main snapshots. For a face without an identity record, the extension uses stored vectors if available. The absence of vectors alone does not mark a link as doubtful. A face without an identity can join the largest identity without a pair score if it meets the ownership and exclusion checks. This path applies to split keys or faces with extension appearances. Check the performer link carefully before you save it.

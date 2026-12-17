@@ -39,7 +39,8 @@ internal static class AiFacePersistedFaceMerger
         IReadOnlyDictionary<string, string> mergedFaceKeyMap,
         CancellationToken ct,
         DbContext? db = null,
-        string cause = "Merged by AI Faces")
+        string cause = "Merged by AI Faces",
+        (int Source, int Target, int Performer)? confirmed = null)
     {
         if (mergedFaceKeyMap.Count == 0)
         {
@@ -68,8 +69,11 @@ internal static class AiFacePersistedFaceMerger
                 Duplicate = facesByKey.GetValueOrDefault(entry.Key),
                 Target = facesByKey.GetValueOrDefault(entry.Value),
             })
-            .Where(static entry => entry.Duplicate is not null
+            .Where(entry => entry.Duplicate is not null
                 && entry.Target is not null
+                && (confirmed is not { } pair || (entry.Duplicate.Id == pair.Source && entry.Target.Id == pair.Target
+                    && entry.Duplicate.PerformerId == pair.Performer && entry.Target.PerformerId == pair.Performer
+                    && !entry.Duplicate.Ignored && !entry.Target.Ignored))
                 && entry.Duplicate.Id != entry.Target.Id
                 && !entry.Duplicate.MergedIntoFaceId.HasValue
                 && !entry.Target.MergedIntoFaceId.HasValue
