@@ -232,6 +232,90 @@ function ToggleField({ label, hint, checked, onToggle }) {
   ]);
 }
 
+function EvidenceRepair() {
+  const [groups, setGroups] = useState([]);
+  const [jobId, setJobId] = useState("");
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const [starting, setStarting] = useState(false);
+  const [confirm, setConfirm] = useState("");
+  const [revision, setRevision] = useState(0);
+
+  useEffect(() => {
+    let disposed = false;
+    let timer;
+    async function refresh() {
+      try {
+        if (jobId) {
+          const job = await getJob(jobId);
+          if (disposed) return;
+          setMessage(job.summary || job.subTask || "Waiting for the repair job to start…");
+          if (isTerminalJobStatus(job.status)) {
+            if (job.status === "failed") setError(job.error || "Repair failed.");
+            if (job.status === "cancelled") setMessage("Repair stopped. Completed repairs have been kept.");
+            setJobId("");
+          } else {
+            timer = setTimeout(refresh, 2000);
+          }
+        } else {
+          const result = await api("/evidence/repair");
+          if (disposed) return;
+          if (result?.jobId) setJobId(result.jobId);
+          setGroups(Array.isArray(result) ? result : []);
+        }
+      } catch {
+        if (!disposed) setError("Could not check face evidence. Refresh to try again.");
+      }
+    }
+    refresh();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
+  }, [jobId, revision]);
+
+  async function start(media, trial, tracks) {
+    setConfirm("");
+    setStarting(true);
+    setError("");
+    setMessage("");
+    try {
+      const result = await api(`/evidence/repair?media=${media}&trial=${trial}&tracks=${tracks}`, { method: "POST" });
+      setGroups([]);
+      if (result?.jobId) setJobId(result.jobId);
+      else setRevision((value) => value + 1);
+    } catch {
+      setError("Could not start repair. Check the refreshed counts and try again.");
+      setRevision((value) => value + 1);
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  if (!groups.length && !message && !jobId && !error) return null;
+  return h("section", { className: "space-y-3 rounded-2xl border border-border bg-card/50 p-4 text-sm" }, [
+    h("h3", { key: "title", className: "font-semibold" }, "Repair missing face evidence"),
+    h("p", { key: "info", className: "text-secondary" },
+      "Some older face tracks lack the data used to compare faces. Repair asks your AI server to analyze the selected files again. It fills exact matches only. Suggestions may update. Links, merges and review decisions stay unchanged. Large jobs can take hours. You can stop them in Jobs."),
+    ...groups.map(({ media, files, tracks }) => h("div", { key: media, className: "flex flex-wrap items-center gap-3" }, [
+      h("span", { key: "scope", className: "mr-auto" },
+        `${tracks.toLocaleString()} ${tracks === 1 ? "track" : "tracks"} missing evidence across ${files.toLocaleString()} ${media}${files === 1 ? "" : "s"}`),
+      files > 1 ? h(ActionButton, { key: "one", label: `Repair one ${media}`, busyLabel: "Starting…", pending: starting, onClick: () => start(media, true, tracks) }) : null,
+      confirm === media ? h("div", { key: "confirm", className: "flex flex-wrap items-center gap-2" }, [
+        h("span", { key: "question" }, `Analyze all ${files.toLocaleString()} ${media}s again?`),
+        h(ActionButton, { key: "cancel", label: "Cancel", onClick: () => setConfirm("") }),
+        h(ActionButton, { key: "start", label: "Start repair", tone: "accent", onClick: () => start(media, false, tracks) }),
+      ]) : h(ActionButton, {
+        key: "all", label: files > 1 ? `Repair all ${media}s` : `Repair ${media}`,
+        busyLabel: "Starting…", pending: starting,
+        onClick: () => files > 1 ? setConfirm(media) : start(media, true, tracks),
+      }),
+    ])),
+    message || jobId ? h("p", { key: "progress", role: "status" }, message || "Starting repair…") : null,
+    error ? h("p", { key: "error", role: "alert", className: "text-rose-300" }, error) : null,
+  ]);
+}
+
 function AiFacesSettingsPanel() {
   const [packs, setPacks] = useState([]);
   const [statusLoaded, setStatusLoaded] = useState(false);
@@ -474,6 +558,7 @@ function AiFacesSettingsPanel() {
 
   return h("div", { className: "ai-faces-settings-panel space-y-5" }, [
     notice ? h(Notice, { key: "notice", tone: "success" }, notice) : null,
+    h(EvidenceRepair, { key: "repair" }),
     h("section", { key: "reference", className: "space-y-4" }, [
       h("div", { key: "intro", className: "flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between" }, [
         h("div", { key: "copy" }, [
