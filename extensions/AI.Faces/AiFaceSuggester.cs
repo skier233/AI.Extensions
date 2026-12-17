@@ -87,6 +87,7 @@ internal sealed class AiFaceSuggester(
                         new EmbeddingSearchOptions
                         {
                             HostType = EmbeddingHostType.Face,
+                            ExcludeHostId = faceId,
                             KindFamily = sourceEmbedding.KindFamily,
                             Modality = sourceEmbedding.Modality,
                             IsSemantic = sourceEmbedding.IsSemantic,

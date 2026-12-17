@@ -39,6 +39,8 @@ public sealed class AiFaceSuggesterTests
                 CreateFaceEmbedding(2, [0.98f, 0.02f]),
                 CreateFaceEmbedding(3, [0.96f, 0.04f]),
                 CreateFaceEmbedding(4, [0.71f, 0.69f]));
+            // Retained observations of the source must not fill the entire neighbor window.
+            db.Embeddings.AddRange(Enumerable.Range(0, 45).Select(_ => CreateFaceEmbedding(1, [1f, 0f])));
             db.Detections.AddRange(
                 CreateFaceDetection(2, DetectionHostType.Image, 101, 0.96f),
                 CreateFaceDetection(3, DetectionHostType.Video, 202, 0.93f, observedAtSec: 14.0),
