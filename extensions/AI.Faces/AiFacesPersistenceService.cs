@@ -359,6 +359,18 @@ internal sealed class AiFacesPersistenceService(IServiceScopeFactory scopeFactor
         return inserted;
     }
 
+    internal static Embedding CreateEmbedding(int faceId, AiPreparedEmbedding embedding, string runId)
+        => new()
+        {
+            HostType = EmbeddingHostType.Face, HostId = faceId,
+            Kind = embedding.Kind, KindFamily = Clean(embedding.KindFamily),
+            Modality = EmbeddingModality.Face, IsSemantic = embedding.IsSemantic,
+            Dim = embedding.Vector.Count, Vector = new Vector(embedding.Vector.ToArray()),
+            SectionIndex = embedding.SectionIndex, StartSec = embedding.StartSeconds, EndSec = embedding.EndSeconds,
+            SourceKey = embedding.SourceKey, SourceRunId = runId,
+            Meta = SerializeMetadata(embedding.Metadata, new Dictionary<string, string?> { ["assetId"] = embedding.AssetId, ["hostRefKind"] = embedding.HostRefKind, ["hostRefKey"] = embedding.HostRefKey, ["modelKey"] = embedding.ModelKey, ["norm"] = embedding.Norm?.ToString(CultureInfo.InvariantCulture), ["runId"] = runId }),
+        };
+
     private static int PersistEmbeddings(IEmbeddingRepository embeddingRepo, AiPreparedArtifactBatch batch, IReadOnlyDictionary<string, Face> facesByKey, AiDispatchRequest request)
     {
         var inserted = 0;
@@ -366,16 +378,7 @@ internal sealed class AiFacesPersistenceService(IServiceScopeFactory scopeFactor
         {
             var faceId = ResolveFaceId(facesByKey, embedding.HostRefKey);
             if (faceId <= 0) continue;
-            embeddingRepo.Add(new Embedding
-            {
-                HostType = EmbeddingHostType.Face, HostId = faceId,
-                Kind = embedding.Kind, KindFamily = Clean(embedding.KindFamily),
-                Modality = EmbeddingModality.Face, IsSemantic = embedding.IsSemantic,
-                Dim = embedding.Vector.Count, Vector = new Vector(embedding.Vector.ToArray()),
-                SectionIndex = embedding.SectionIndex, StartSec = embedding.StartSeconds, EndSec = embedding.EndSeconds,
-                SourceKey = embedding.SourceKey, SourceRunId = request.Context.RunId,
-                Meta = SerializeMetadata(embedding.Metadata, new Dictionary<string, string?> { ["assetId"] = embedding.AssetId, ["hostRefKind"] = embedding.HostRefKind, ["hostRefKey"] = embedding.HostRefKey, ["modelKey"] = embedding.ModelKey, ["norm"] = embedding.Norm?.ToString(CultureInfo.InvariantCulture), ["runId"] = request.Context.RunId }),
-            });
+            embeddingRepo.Add(CreateEmbedding(faceId, embedding, request.Context.RunId));
             inserted++;
         }
         return inserted;

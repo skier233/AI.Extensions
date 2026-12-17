@@ -22,8 +22,8 @@ internal sealed class AiFacePreparationService
     private const double TrackerEmbeddingWeight = 0.65;
     private const double HardMinimumDetectionScore = 0.3;
     private const double HardMinimumEmbeddingNorm = 10.0;
-    private const double AnchorDetectionScore = 0.65;
-    private const double AnchorEmbeddingNorm = 18.0;
+    internal const double AnchorDetectionScore = 0.65;
+    internal const double AnchorEmbeddingNorm = 18.0;
     private const double MinimumNormalizedAnchorArea = 0.01;
     private const double MinimumPixelAnchorArea = 4096.0;
     private const double RepresentativeDedupSimilarity = 0.96;
@@ -1685,7 +1685,7 @@ internal sealed class AiFacePreparationService
         return moment.Value + span;
     }
 
-    private static string FormatBoundingBox(AiBoundingBox boundingBox)
+    internal static string FormatBoundingBox(AiBoundingBox boundingBox)
         => JsonSerializer.Serialize(new[]
         {
             boundingBox.X1,

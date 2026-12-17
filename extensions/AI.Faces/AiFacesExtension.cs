@@ -67,6 +67,8 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         services.AddSingleton<AiFaceReferenceBackfillService>();
         services.AddSingleton<AiFaceCoverBackfillService>();
         services.AddSingleton<AiFaceIdentityWorkGate>();
+        services.AddSingleton<AiFaceEvidenceRepair>();
+        services.AddHttpClient();
         services.AddSingleton<AiFaceLinkedPerformerConsolidationService>();
         services.AddSingleton<AiFaceLinkedPerformerMergeQueue>();
         services.AddSingleton<IFaceConsolidationStatusProvider>(sp => sp.GetRequiredService<AiFaceLinkedPerformerMergeQueue>());
@@ -214,6 +216,32 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
     public override void MapEndpoints(IEndpointRouteBuilder endpoints)
     {
         var group = endpoints.MapGroup("/api/ext/ai-faces").WithTags("AI.Faces");
+
+        group.MapGet("/evidence/repair", async (AiFaceEvidenceRepair repair, IJobService jobs, ICurrentPrincipalAccessor principal, CancellationToken ct) =>
+        {
+            if (!CanRepair(principal)) return Results.NoContent();
+            if (AiFaceEvidenceRepair.Active(jobs) is { } job) return Results.Ok(new { jobId = job.Id });
+            var gaps = await repair.ScanAsync(ct);
+            return Results.Ok(gaps.GroupBy(g => g.HostType).Select(group => new
+            {
+                media = group.Key.ToString().ToLowerInvariant(),
+                files = group.Select(g => (g.HostId, g.Run)).Distinct().Count(),
+                tracks = group.Count()
+            }));
+        });
+
+        group.MapPost("/evidence/repair", async (string media, bool trial, int tracks, AiFaceEvidenceRepair repair, IJobService jobs,
+            ICurrentPrincipalAccessor principal, CancellationToken ct) =>
+        {
+            if (!CanRepair(principal)) return Results.Forbid();
+            if (media is not ("image" or "video")) return Results.BadRequest();
+            var gaps = (await repair.ScanAsync(ct)).Where(g => g.HostType.ToString().Equals(media, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (gaps.Count == 0) return Results.NoContent();
+            if (!trial && gaps.Count != tracks)
+                return Results.Conflict(new { error = "The number of tracks changed. Refresh the preview before starting." });
+            var jobId = repair.Start(jobs, gaps, trial);
+            return Results.Accepted($"/api/jobs/{jobId}", new { jobId });
+        });
 
         group.MapGet("/settings", async (IAiFacesSettingsStore settingsStore, CancellationToken ct) =>
             Results.Ok(await settingsStore.LoadAsync(ct)));
@@ -431,6 +459,9 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
             ALTER TABLE ext_ai_faces_identity ADD COLUMN IF NOT EXISTS cover_observed_at_seconds double precision NULL;
             """);
     }
+
+    private static bool CanRepair(ICurrentPrincipalAccessor accessor)
+        => accessor.Current is { ReadRestrictedEntityKinds.Count: 0, ReadGrantedEntityKinds.Count: 0 } principal && principal.Has(Permissions.All);
 
     private static IResult? RequirePermission(ICurrentPrincipalAccessor principalAccessor, string permission)
     {
