@@ -70,6 +70,7 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         services.AddSingleton<AiFaceLinkedPerformerConsolidationService>();
         services.AddSingleton<AiFaceLinkedPerformerMergeQueue>();
         services.AddSingleton<IFaceConsolidationStatusProvider>(sp => sp.GetRequiredService<AiFaceLinkedPerformerMergeQueue>());
+        services.AddSingleton<IFaceReviewEvidenceProvider, AiFaceReviewEvidenceProvider>();
         services.AddSingleton<AiFaceAnchorRebuildService>();
         services.AddSingleton(static services => new AiFacePreparationService(
             services.GetRequiredService<IFaceIdentityStore>(),
@@ -109,6 +110,7 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         PublishContributions<IFaceOccurrenceEditor>(services);
         PublishContributions<IFaceMergeUndoer>(services);
         PublishContributions<IFaceConsolidationStatusProvider>(services);
+        PublishContributions<IFaceReviewEvidenceProvider>(services);
         services.GetRequiredService<StoreBackedFaceIdentityStateStore>().Attach(Store);
         services.GetRequiredService<StoreBackedAiFacesSettingsStore>().Attach(Store);
         AiFacesSettingsRuntime.Attach(services.GetRequiredService<IAiFacesSettingsStore>());

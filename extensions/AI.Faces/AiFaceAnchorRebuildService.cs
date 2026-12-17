@@ -134,7 +134,7 @@ internal sealed class AiFaceAnchorRebuildService(IServiceScopeFactory scopeFacto
     }
 
     // Cove stores the norm as a string in the embedding metadata; an embedding without one is never a candidate.
-    private static double ReadNorm(JsonDocument? meta)
+    internal static double ReadNorm(JsonDocument? meta)
     {
         if (meta is null
             || meta.RootElement.ValueKind != JsonValueKind.Object
