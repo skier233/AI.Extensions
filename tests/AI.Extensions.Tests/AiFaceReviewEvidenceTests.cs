@@ -126,6 +126,15 @@ public sealed class AiFaceReviewEvidenceTests
         db.Add(new FaceAppearance { FaceId = confirmed.Id, HostId = 12, HostType = FaceAppearanceHostType.Image, SourceKey = "ext:ai.faces" });
         await db.SaveChangesAsync();
         Assert.True((await Compare())[candidate.Id].SharesMedia);
+        // A close rival beyond the first page must still veto a match.
+        for (var i = 0; i < 512; i++)
+            AddVector(competitor, $"other-{i}", 1);
+        AddVector(competitor, "late-rival", 0);
+        await db.SaveChangesAsync();
+        Assert.Empty(await Compare());
+        db.Remove(await db.Embeddings.OrderBy(e => e.Id).LastAsync());
+        await db.SaveChangesAsync();
+        Assert.True((await Compare())[candidate.Id].SharesMedia);
         db.Add(new FaceSuggestionDecision { FaceId = candidate.Id, PerformerId = target.Id, UserId = 1, Decision = "reject" });
         await db.SaveChangesAsync();
         Assert.Empty(await Compare());

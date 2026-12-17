@@ -121,16 +121,20 @@ internal sealed class AiFaceReviewEvidenceProvider(IServiceScopeFactory scopes) 
         // anchor, and the strongest competitor can disqualify even a very close resemblance.
         var otherIds = visible.Where(f => f.PerformerId != null && f.PerformerId != performerId
             && db.Set<Performer>().Any(p => p.Id == f.PerformerId)).Select(f => f.Id);
+        // Rival metadata includes media paths and track details we never use. Filter the
+        // model in SQL and fetch only the vector and paging key, even for large libraries.
+        var rivals = vectors.Where(e => otherIds.Contains(e.HostId) && e.SourceKey == "ext:ai.faces"
+            && e.Kind == "face.embed.v1" && e.KindFamily == "face.v1" && !e.IsSemantic && e.Dim == 512);
         const int pageSize = 512;
         var lastId = 0;
         while (pending.Count > 0)
         {
-            var page = await vectors.Where(e => e.Id > lastId && otherIds.Contains(e.HostId))
-                .OrderBy(e => e.Id).Take(pageSize).ToListAsync(ct);
+            var page = await rivals.Where(e => e.Id > lastId)
+                .OrderBy(e => e.Id).Take(pageSize).Select(e => new { e.Id, e.Vector }).ToListAsync(ct);
             foreach (var e in page)
             {
                 ct.ThrowIfCancellationRequested();
-                if (Normalize(e, "") is not { } rival)
+                if (Normalize(e.Vector, "") is not { } rival)
                     continue;
                 foreach (var (id, match) in pending)
                     if (!match.Consider(rival))
@@ -153,8 +157,13 @@ internal sealed class AiFaceReviewEvidenceProvider(IServiceScopeFactory scopes) 
         if (e.SourceKey != "ext:ai.faces" || e.Kind != "face.embed.v1" || e.KindFamily != "face.v1" || e.IsSemantic)
             return null;
 
-        var vector = e.Vector.ToArray();
-        if (vector.Length != 512 || vector.Length != e.Dim)
+        return e.Dim == 512 ? Normalize(e.Vector, asset) : null;
+    }
+
+    private static ReviewSample? Normalize(Pgvector.Vector value, string asset)
+    {
+        var vector = value.ToArray();
+        if (vector.Length != 512)
             return null;
         var length = MathF.Sqrt(vector.Sum(x => x * x));
         if (!float.IsFinite(length) || length <= 0)
