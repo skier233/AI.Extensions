@@ -13,9 +13,9 @@ public sealed class AiFaceReviewEvidenceTests
         => new(asset, [x, y, MathF.Sqrt(Math.Max(0, 1 - x * x - y * y))]);
 
     private static Cove.Core.Interfaces.FaceReviewSupport? CompareSamples(
-        ReviewSample[] observations, ReviewSample[] target, ReviewSample[] competitors)
+        ReviewSample[] observations, ReviewSample[] target, ReviewSample[] competitors, bool limitedOnly = false)
     {
-        var match = AiFaceReviewScoring.Screen(observations, target, false, default);
+        var match = AiFaceReviewScoring.Screen(observations, target, false, default, limitedOnly);
         return match != null && competitors.All(match.Consider) ? match.Result : null;
     }
 
@@ -36,6 +36,24 @@ public sealed class AiFaceReviewEvidenceTests
         Assert.Null(CompareSamples([candidate], target, []));
         Assert.Null(CompareSamples([candidate, Sample("second", 0, 1)], target, rivals));
         Assert.Null(CompareSamples([candidate], [Sample("a", .56f), target[1], target[2]], [Sample("other", .47f)]));
+    }
+
+    [Fact]
+    public void LimitedEvidenceKeepsTheRivalAndEveryObservationChecksAndExcludesStrongMatches()
+    {
+        ReviewSample[] rivals = [Sample("other", .33f)];
+        ReviewSample[] candidate = [Sample("own", 1)];
+        ReviewSample[] target = [Sample("a", .54f), Sample("b", .53f), Sample("c", .51f)];
+        Assert.Null(CompareSamples(candidate, target, rivals));
+        Assert.NotNull(CompareSamples(candidate, target, rivals, limitedOnly: true));
+        target[0] = Sample("a", .67f);
+        Assert.Null(CompareSamples(candidate, target, rivals, limitedOnly: true));
+        Assert.Equal(1, CompareSamples(candidate, [target[0]], rivals, limitedOnly: true)?.SupportingAssets);
+        Assert.Null(CompareSamples(candidate, [Sample("own", 1)], rivals, limitedOnly: true));
+        Assert.Null(CompareSamples(candidate, [Sample("a", .49f)], rivals, limitedOnly: true));
+        Assert.Null(CompareSamples(candidate, [target[2]], [Sample("other", .4f)], limitedOnly: true));
+        Assert.Null(CompareSamples(candidate, [target[0]], [Sample("other", .49f)], limitedOnly: true));
+        Assert.Null(CompareSamples([.. candidate, Sample("second", 0, 1)], target, rivals, limitedOnly: true));
     }
 
     [Fact]
@@ -76,10 +94,10 @@ public sealed class AiFaceReviewEvidenceTests
         await db.SaveChangesAsync();
 
         async Task<Dictionary<int, Cove.Core.Interfaces.FaceReviewSupport>> Compare(
-            string? doubtful = null, AiFaceIdentityExclusions? exclusions = null)
+            string? doubtful = null, AiFaceIdentityExclusions? exclusions = null, bool limitedOnly = false)
             => await AiFaceReviewEvidenceProvider.CompareAsync(db, target.Id, 1, [candidate.Id], 16,
                 doubtful is null ? new HashSet<string>() : new HashSet<string> { doubtful },
-                exclusions ?? AiFaceIdentityExclusions.Empty, default);
+                exclusions ?? AiFaceIdentityExclusions.Empty, default, limitedOnly);
 
         Assert.Empty(await Compare());
         db.Add(new FaceSuggestionDecision { FaceId = confirmed.Id, PerformerId = target.Id, UserId = 1, Decision = "accept" });
@@ -95,6 +113,7 @@ public sealed class AiFaceReviewEvidenceTests
         });
         await db.SaveChangesAsync();
         Assert.Empty(await Compare());
+        Assert.Equal(2, (await Compare(limitedOnly: true))[candidate.Id].SupportingAssets);
         moved.Meta = original;
         var uncovered = new FaceAppearance { FaceId = candidate.Id, HostId = 8, HostType = FaceAppearanceHostType.Image, SourceKey = "ext:ai.faces" };
         db.Add(uncovered);

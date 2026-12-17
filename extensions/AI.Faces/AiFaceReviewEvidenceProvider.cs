@@ -10,7 +10,7 @@ namespace AI.Faces;
 internal sealed class AiFaceReviewEvidenceProvider(IServiceScopeFactory scopes) : IFaceReviewEvidenceProvider
 {
     public async Task<IReadOnlyDictionary<int, FaceReviewSupport>> CompareAsync(
-        int performerId, int reviewerId, IReadOnlyCollection<int> candidateIds, CancellationToken cancellationToken)
+        int performerId, int reviewerId, IReadOnlyCollection<int> candidateIds, bool limitedOnly, CancellationToken cancellationToken)
     {
         await using var scope = scopes.CreateAsyncScope();
         var services = scope.ServiceProvider;
@@ -18,12 +18,12 @@ internal sealed class AiFaceReviewEvidenceProvider(IServiceScopeFactory scopes) 
         var doubtful = await services.GetRequiredService<AiFaceDoubtfulLinkStore>().LoadAsync(performerId, cancellationToken);
         var splits = await services.GetRequiredService<AiFaceIdentityExclusionStore>().LoadAsync(cancellationToken);
         return await CompareAsync(services.GetRequiredService<DbContext>(), performerId, reviewerId, candidateIds,
-            settings.AnchorMinimumEmbeddingNorm, doubtful, splits, cancellationToken);
+            settings.AnchorMinimumEmbeddingNorm, doubtful, splits, cancellationToken, limitedOnly);
     }
 
     internal static async Task<Dictionary<int, FaceReviewSupport>> CompareAsync(
         DbContext db, int performerId, int reviewerId, IReadOnlyCollection<int> candidateIds, double minimumNorm,
-        IReadOnlySet<string> doubtful, AiFaceIdentityExclusions splits, CancellationToken ct)
+        IReadOnlySet<string> doubtful, AiFaceIdentityExclusions splits, CancellationToken ct, bool limitedOnly = false)
     {
         var visible = db.Set<Face>().AsNoTracking().Where(f => !f.Ignored && f.MergedIntoFaceId == null);
         var decisions = db.Set<FaceSuggestionDecision>().Where(d => d.UserId == reviewerId);
@@ -113,7 +113,7 @@ internal sealed class AiFaceReviewEvidenceProvider(IServiceScopeFactory scopes) 
         var pending = new Dictionary<int, AiFaceReviewScoring.Comparison>();
         foreach (var (id, face) in observations)
         {
-            if (eligible.Contains(id) && AiFaceReviewScoring.Screen(face, samples, shared.Contains(id), ct) is { } match)
+            if (eligible.Contains(id) && AiFaceReviewScoring.Screen(face, samples, shared.Contains(id), ct, limitedOnly) is { } match)
                 pending[id] = match;
         }
 

@@ -7,7 +7,7 @@ internal sealed record ReviewSample(string Asset, float[] Unit);
 
 /// <summary>
 /// Conservative screening for the review list only. A best pair alone can be a look-alike.
-/// Each observation must agree with several distinct assets, even the weakest one in a cluster.
+/// Every observation needs independent support. Strong matches require several distinct assets.
 /// These similarities are cosine scores, not calibrated identity probabilities.
 /// </summary>
 internal static class AiFaceReviewScoring
@@ -32,9 +32,9 @@ internal static class AiFaceReviewScoring
     }
 
     internal static Comparison? Screen(
-        IReadOnlyList<ReviewSample> observations, IReadOnlyList<ReviewSample> target, bool shared, CancellationToken ct)
+        IReadOnlyList<ReviewSample> observations, IReadOnlyList<ReviewSample> target, bool shared, CancellationToken ct, bool limitedOnly = false)
     {
-        if (observations.Count == 0 || target.Count < 3)
+        if (observations.Count == 0 || target.Count < (limitedOnly ? 1 : 3))
             return null;
 
         var ownAssets = observations.Select(sample => sample.Asset).ToHashSet(StringComparer.Ordinal);
@@ -62,9 +62,14 @@ internal static class AiFaceReviewScoring
 
             weakest = Math.Min(weakest, best);
             minimumSupport = Math.Min(minimumSupport, supporting.Count);
-            if (weakest < .55f || minimumSupport < 3)
+            if (minimumSupport == 0)
                 return null;
         }
+
+        // Keep the lists disjoint. The limited evidence view requires individual selection.
+        var strong = weakest >= .55f && minimumSupport >= 3;
+        if (limitedOnly == strong)
+            return null;
 
         return new Comparison(observations, weakest, minimumSupport, shared);
     }
