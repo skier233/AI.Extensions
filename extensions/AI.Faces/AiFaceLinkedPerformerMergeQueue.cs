@@ -18,7 +18,7 @@ namespace AI.Faces;
 /// One job runs at a time and works through the performers that are due, one after another, so two merges of the
 /// same performer never overlap. Pending checks survive restart and receive a fresh quiet period.
 /// </summary>
-internal sealed class AiFaceLinkedPerformerMergeQueue : IFaceConsolidationStatusProvider
+internal sealed class AiFaceLinkedPerformerMergeQueue : IFaceConsolidationStatusProvider, IFaceConsolidationQueue
 {
     public const string JobType = "ai-faces-merge-linked";
 
@@ -89,12 +89,11 @@ internal sealed class AiFaceLinkedPerformerMergeQueue : IFaceConsolidationStatus
         await _changes.WaitAsync(ct);
         try
         {
-            _store = store;
             var json = await store.GetAsync(PendingKey, ct);
-            if (json is null)
-                return;
-
-            var ids = JsonSerializer.Deserialize<int[]>(json) ?? [];
+            var ids = json is null ? [] : JsonSerializer.Deserialize<int[]>(json) ?? [];
+            if (_dueByPerformerId.Keys.Except(ids).Any())
+                await store.SetAsync(PendingKey, JsonSerializer.Serialize(ids.Union(_dueByPerformerId.Keys)), ct);
+            _store = store;
             lock (_lock)
             {
                 foreach (var id in ids.Where(id => id > 0))
@@ -104,6 +103,7 @@ internal sealed class AiFaceLinkedPerformerMergeQueue : IFaceConsolidationStatus
         }
         catch (JsonException ex)
         {
+            _store = store;
             _logger?.LogWarning(ex, "Skipped unreadable pending face checks. Run the linked face merge task to check them again.");
         }
         finally
@@ -126,16 +126,18 @@ internal sealed class AiFaceLinkedPerformerMergeQueue : IFaceConsolidationStatus
         await Pump.WaitAsync(ct);
     }
 
-    public async Task RequestAsync(int performerId)
+    public Task RequestAsync(int performerId) => EnsureQueuedAsync(performerId);
+
+    public async Task<bool> EnsureQueuedAsync(int performerId)
     {
         if (performerId <= 0)
-            return;
+            return false;
 
         await _changes.WaitAsync();
         try
         {
             if (_stop.IsCancellationRequested)
-                return;
+                return false;
 
             // Repeated links only reset the clock. The stored set is unchanged.
             if (!_dueByPerformerId.ContainsKey(performerId) && _store != null)
@@ -145,6 +147,7 @@ internal sealed class AiFaceLinkedPerformerMergeQueue : IFaceConsolidationStatus
             {
                 _dueByPerformerId[performerId] = _now() + _quietPeriod;
                 StartPump();
+                return _store != null;
             }
         }
         finally

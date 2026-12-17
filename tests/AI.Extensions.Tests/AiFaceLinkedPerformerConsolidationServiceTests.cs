@@ -603,7 +603,7 @@ public sealed class AiFaceLinkedPerformerConsolidationServiceTests
 
         var first = Create();
         await first.RestoreAsync(store);
-        await first.RequestAsync(1);
+        Assert.True(await first.EnsureQueuedAsync(1));
         await first.RequestAsync(1);
         await first.RequestAsync(2);
         await clock.WaitForDelayAsync();
@@ -611,6 +611,7 @@ public sealed class AiFaceLinkedPerformerConsolidationServiceTests
         clock.CompleteDelay();
         await jobs.WaitForWorkAsync(1);
         await first.StopAsync();
+        Assert.False(await first.EnsureQueuedAsync(3));
 
         var restarted = Create();
         await restarted.RestoreAsync(store);

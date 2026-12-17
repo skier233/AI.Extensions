@@ -209,7 +209,7 @@ These examples assume complete evidence and valid links. No example automaticall
 
 ## 4. Automatic merge checks
 
-After a link, Cove publishes `performer.faces-linked`. The [queue](../extensions/AI.Faces/AiFaceLinkedPerformerMergeQueue.cs) stores the performer ID in `pending-linked-performer-checks`. A new event for that performer starts the 30-second delay again. Review can continue during this delay.
+After a link, Cove publishes `performer.faces-linked`. The [queue](../extensions/AI.Faces/AiFaceLinkedPerformerMergeQueue.cs) stores the performer ID in `pending-linked-performer-checks`. A new event for that performer starts the 30-second delay again. Review can continue during this delay. The queue acknowledges a saved batch only after it has stored the pending performer. Repeated deliveries share the same waiting check.
 
 The job **AI Faces: Merge newly linked faces** (`ai-faces-merge-linked`) processes performers whose delay has expired. It reads the current links. The queue retains up to 256 recent results. The status check uses results less than 5 minutes old.
 
