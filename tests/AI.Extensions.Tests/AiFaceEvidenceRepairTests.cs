@@ -132,8 +132,103 @@ public sealed class AiFaceEvidenceRepairTests
         using var http = new HttpClient(new InferenceHandler());
         var client = new AI.Core.NsfwAiServerClient(http, new AI.Core.AiModelCatalogCache(TimeProvider.System));
         using var models = JsonDocument.Parse(Models);
-        var result = await AiFaceEvidenceRepair.AnalyzeAsync(client, new(), new AiRun { Models = models },
-            "/mapped/image", true, CancellationToken.None);
-        Assert.NotNull(result);
+        var pair = new AiFaceEvidenceRepair.ModelPair(AiFaceEvidenceRepair.Model(models.RootElement, "FaceDetection")!,
+            AiFaceEvidenceRepair.Model(models.RootElement, "FaceEmbedding")!);
+        var result = await AiFaceEvidenceRepair.AnalyzeAsync(client, new(), pair, ["/mapped/image"], null, CancellationToken.None);
+        Assert.Single(result);
+    }
+
+    private static readonly AiFaceEvidenceRepair.ModelPair Pair = new(
+        new("detector", "det", 1, "1.0"), new("embedder", "emb", 2, "v2"));
+
+    [Fact]
+    public void BatchUsesExactAssetIdsAcrossReorderedAndMissingResults()
+    {
+        var batch = JsonSerializer.Deserialize<JsonElement>($$"""
+            {"models":{{Models}},"result":[
+                {"asset_id":"second","marker":2},
+                {"asset_id":"unknown"},
+                {"asset_id":"FIRST"},
+                {"asset_id":"first","marker":1},
+                {"asset_id":"bad","models":[]},
+                {"asset_id":"nested","result":{"asset_id":"other"} },
+                {"marker":0}
+            ]}
+            """);
+        var matches = AiFaceEvidenceRepair.ImageResults(batch, Pair, ["first", "second", "missing", "bad", "nested"]);
+        Assert.Equal(2, matches.Count);
+        Assert.Equal(1, matches["first"].GetProperty("marker").GetInt32());
+        Assert.Equal(2, matches["second"].GetProperty("marker").GetInt32());
+    }
+
+    [Fact]
+    public void DuplicateRequestsAndDuplicateResponsesAreNeverAssigned()
+    {
+        var batch = JsonSerializer.Deserialize<JsonElement>($$"""
+            {"models":{{Models}},"result":[
+                {"asset_id":"a"},{"asset_id":"b"},{"asset_id":"b","models":[]},{"asset_id":"c"},{"asset_id":"c"},
+                {"asset_id":"c"},{"asset_id":"d"}
+            ]}
+            """);
+        var matches = AiFaceEvidenceRepair.ImageResults(batch, Pair, ["a", "a", "b", "c", "d"]);
+        Assert.Equal("d", Assert.Single(matches).Key);
+    }
+
+    [Fact]
+    public void BatchRejectsConflictingOuterOrMissingModelEvidence()
+    {
+        var batch = JsonSerializer.Deserialize<JsonElement>($$"""
+            {"models":[],"result":[{"asset_id":"a","models":{{Models}}}]}
+            """);
+        Assert.Empty(AiFaceEvidenceRepair.ImageResults(batch, Pair, ["a"]));
+        var missing = JsonSerializer.Deserialize<JsonElement>("""{"result":[{"asset_id":"a"}]}""");
+        Assert.Empty(AiFaceEvidenceRepair.ImageResults(missing, Pair, ["a"]));
+    }
+
+    [Fact]
+    public async Task MultipleImagesShareOneRequest()
+    {
+        var calls = 0;
+        using var http = new HttpClient(new BatchHandler(async (message, ct) =>
+        {
+            calls++;
+            using var request = JsonDocument.Parse(await message.Content!.ReadAsStringAsync(ct));
+            Assert.Equal(new[] { "one", "two" }, request.RootElement.GetProperty("paths").Deserialize<string[]>());
+            return new(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent($$"""
+                    {"models":{{Models}},"result":[{"asset_id":"two"},{"asset_id":"one"}]}
+                    """)
+            };
+        }));
+        var client = new AI.Core.NsfwAiServerClient(http, new AI.Core.AiModelCatalogCache(TimeProvider.System));
+        var results = await AiFaceEvidenceRepair.AnalyzeAsync(client, new(), Pair, ["one", "two"], null, CancellationToken.None);
+        Assert.Equal(1, calls);
+        Assert.Equal(2, results.Count);
+    }
+
+    private sealed class BatchHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) => send(request, ct);
+    }
+
+    [Fact]
+    public void MappingCollisionsAreExcludedEvenAcrossSingleImageBatches()
+    {
+        var settings = new AI.Core.AiCoreConnectionSettings
+        {
+            ImageBatchSize = 1,
+            PathMappings = [new() { FromPrefix = "/a", ToPrefix = "/server" }, new() { FromPrefix = "/b", ToPrefix = "/server" }]
+        };
+        var ambiguous = AiFaceEvidenceRepair.AmbiguousPaths(["/a/one", "/a/two", "/b/one"], settings);
+        Assert.Equal("/server/one", Assert.Single(ambiguous));
+    }
+
+    [Fact]
+    public void PerImageErrorsRemainVisibleWithoutModelMetadata()
+    {
+        var batch = JsonSerializer.Deserialize<JsonElement>("""{"result":[{"asset_id":"a","error":"missing"}]}""");
+        var matches = AiFaceEvidenceRepair.ImageResults(batch, Pair, ["a", "b"]);
+        Assert.Equal("missing", Assert.Single(matches).Value.GetProperty("error").GetString());
     }
 }
