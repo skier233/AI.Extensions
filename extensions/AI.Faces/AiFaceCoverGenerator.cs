@@ -189,20 +189,32 @@ internal static class AiFaceCoverGenerator
 
     private static string FormatSeconds(double seconds) => seconds.ToString("0.###", CultureInfo.InvariantCulture);
 
+    /// <summary>
+    /// Each argument stays whole, so a path holding a quote or a backslash is still one argument.
+    /// </summary>
+    internal static IReadOnlyList<string> FrameExtractionArguments(string videoPath, double seconds, bool downscale) =>
+    [
+        "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-ss", seconds.ToString("0.###", CultureInfo.InvariantCulture), "-i", videoPath,
+        "-an", "-sn", "-dn", "-frames:v", "1",
+        .. downscale ? ["-vf", $"scale={VideoFrameExtractWidth}:-2"] : Array.Empty<string>(),
+        "-q:v", "3", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+    ];
+
     private static Process? StartFrameExtraction(string ffmpegPath, string videoPath, double seconds, bool downscale)
     {
         try
         {
-            var scaleFilter = downscale ? $" -vf scale={VideoFrameExtractWidth}:-2" : string.Empty;
             var psi = new ProcessStartInfo
             {
                 FileName = ffmpegPath,
-                Arguments = $"-hide_banner -loglevel error -nostdin -ss {seconds.ToString("0.###", CultureInfo.InvariantCulture)} -i \"{videoPath}\" -an -sn -dn -frames:v 1{scaleFilter} -q:v 3 -f image2pipe -vcodec mjpeg pipe:1",
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 CreateNoWindow = true,
             };
+            foreach (var argument in FrameExtractionArguments(videoPath, seconds, downscale))
+                psi.ArgumentList.Add(argument);
 
             return Process.Start(psi);
         }
