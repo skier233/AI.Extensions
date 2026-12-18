@@ -19,6 +19,28 @@ namespace AI.Extensions.Tests;
 public sealed class AiFaceSuggesterTests
 {
     [Fact]
+    public async Task BatchKeepsLocalSimilarityAndEvidenceSeparateForEachSource()
+    {
+        await using var provider = CreateProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        db.Performers.AddRange(new Performer { Id = 1, Name = "First" }, new Performer { Id = 2, Name = "Second" });
+        db.Faces.AddRange(new Face { Id = 1 }, new Face { Id = 2 },
+            new Face { Id = 3, PerformerId = 1 }, new Face { Id = 4, PerformerId = 2 });
+        db.Embeddings.AddRange(CreateFaceEmbedding(1, [1, 0]), CreateFaceEmbedding(2, [0, 1]),
+            CreateFaceEmbedding(3, [0.9f, 0.1f]), CreateFaceEmbedding(4, [0.1f, 0.9f]));
+        await db.SaveChangesAsync();
+
+        var suggester = scope.ServiceProvider.GetRequiredService<IFaceSuggester>();
+        var results = await suggester.SuggestForBatchAsync([1, 2], 5, new FaceSuggestionOptions());
+        foreach (var id in new[] { 1, 2 })
+        {
+            Assert.Equal(id, results[id][0].PerformerId);
+            Assert.Equal(id + 2, Assert.Single(results[id][0].Evidence).FaceId);
+        }
+    }
+
+    [Fact]
     public void ReferenceNeighborsReuseEqualVectorsOnlyWithinOnePack()
     {
         SaieReferencePack Pack(float[] centroid) => new(

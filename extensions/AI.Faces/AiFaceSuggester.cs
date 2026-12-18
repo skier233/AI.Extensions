@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging;
 using Cove.Core.DTOs;
 using Cove.Core.Entities;
 using Cove.Core.Interfaces;
@@ -20,7 +22,8 @@ internal sealed class AiFaceSuggester(
     AiFaceReferencePackStore referencePackStore,
     AiFaceReferenceSuggestionDecisionStore referenceSuggestionDecisionStore,
     AiFaceReferencePerformerResolver referencePerformerResolver,
-    DbContext db) : IFaceSuggester
+    DbContext db,
+    ILogger<AiFaceSuggester>? logger = null) : IFaceSuggester
 {
     private const int SourceEmbeddingCount = 4;
     private const int CandidateK = 40;
@@ -51,6 +54,7 @@ internal sealed class AiFaceSuggester(
         if (distinctFaceIds.Length == 0)
             return new Dictionary<int, IReadOnlyList<FaceSuggestionDto>>();
 
+        var timer = Stopwatch.StartNew();
         var eligibleFaces = await faceRepository.FindFacesAsync(new FaceFilter
         {
             Ids = distinctFaceIds,
@@ -70,17 +74,20 @@ internal sealed class AiFaceSuggester(
 
         var sourceEmbeddingsByFaceId = allSourceEmbeddings
             .OrderByDescending(static e => e.CreatedAt)
+            .ThenByDescending(static e => e.Id)
             .GroupBy(static e => e.HostId)
             .ToDictionary(static g => g.Key, static g => (IReadOnlyList<Embedding>)g.Take(SourceEmbeddingCount).ToArray());
 
+        var sourcesMs = timer.ElapsedMilliseconds;
         var referenceSuggestionsByFaceId = options.IncludeReferenceMatches && sourceEmbeddingsByFaceId.Count > 0
             ? await BuildReferenceSuggestionsByFaceAsync(sourceEmbeddingsByFaceId, maxResults, cancellationToken)
             : new Dictionary<int, IReadOnlyList<FaceSuggestionDto>>();
 
-        var suggestionsByFaceId = new Dictionary<int, IReadOnlyList<FaceSuggestionDto>>();
+        var referencesMs = timer.ElapsedMilliseconds;
+        var rawByFace = new Dictionary<int, List<RawFaceMatch>>();
         foreach (var faceId in eligibleFaceIds)
         {
-            var rawMatches = new List<RawFaceMatch>();
+            var rawMatches = rawByFace[faceId] = [];
             if (sourceEmbeddingsByFaceId.TryGetValue(faceId, out var faceSourceEmbeddings) && faceSourceEmbeddings.Count > 0)
             {
                 foreach (var sourceEmbedding in faceSourceEmbeddings)
@@ -104,13 +111,23 @@ internal sealed class AiFaceSuggester(
                         .Select(match => new RawFaceMatch(match.Embedding.HostId, ClampSimilarity(1f - match.Distance))));
                 }
             }
+        }
 
-            var localSuggestions = rawMatches.Count == 0 ? [] : await BuildLocalSuggestionsAsync(rawMatches, cancellationToken);
+        var searchMs = timer.ElapsedMilliseconds;
+        var candidates = await LoadCandidatesAsync(rawByFace.Values.SelectMany(static rows => rows), cancellationToken);
+        var suggestionsByFaceId = new Dictionary<int, IReadOnlyList<FaceSuggestionDto>>();
+        foreach (var (faceId, rawMatches) in rawByFace)
+        {
+            var localSuggestions = BuildLocalSuggestions(rawMatches, candidates);
             referenceSuggestionsByFaceId.TryGetValue(faceId, out var referenceSuggestions);
             suggestionsByFaceId[faceId] = MergeAndRankSuggestions(localSuggestions, referenceSuggestions ?? []);
         }
 
-        return await ApplyHostEvidenceBoostForBatchAsync(eligibleFaceIds, suggestionsByFaceId, maxResults, cancellationToken);
+        var rankingMs = timer.ElapsedMilliseconds;
+        var results = await ApplyHostEvidenceBoostForBatchAsync(eligibleFaceIds, suggestionsByFaceId, maxResults, cancellationToken);
+        logger?.LogDebug("Face suggestions for {Count} faces. Sources {Sources}ms, references {References}ms, local search {Search}ms, ranking {Ranking}ms, host evidence {Evidence}ms",
+            eligibleFaceIds.Length, sourcesMs, referencesMs - sourcesMs, searchMs - referencesMs, rankingMs - searchMs, timer.ElapsedMilliseconds - rankingMs);
+        return results;
     }
 
     private async Task<IReadOnlyDictionary<int, IReadOnlyList<FaceSuggestionDto>>> ApplyHostEvidenceBoostForBatchAsync(
@@ -327,9 +344,10 @@ internal sealed class AiFaceSuggester(
             .ToList();
     }
 
-    private async Task<IReadOnlyList<FaceSuggestionDto>> BuildLocalSuggestionsAsync(IReadOnlyList<RawFaceMatch> rawMatches, CancellationToken cancellationToken)
+    private async Task<Dictionary<int, CandidateFaceMatch>> LoadCandidatesAsync(IEnumerable<RawFaceMatch> rawMatches, CancellationToken cancellationToken)
     {
         var candidateFaceIds = rawMatches.Select(static m => m.FaceId).Distinct().ToArray();
+        if (candidateFaceIds.Length == 0) return [];
         var candidateFaces = await faceRepository.FindFacesAsync(new FaceFilter
         {
             Ids = candidateFaceIds,
@@ -340,35 +358,31 @@ internal sealed class AiFaceSuggester(
         }, tracking: false, cancellationToken);
 
         if (candidateFaces.Count == 0) return [];
-        var candidateFaceDict = candidateFaces.ToDictionary(static f => f.Id);
-        var matchedFaceIds = candidateFaceDict.Keys.ToArray();
+        // A linked neighbour may have thousands of detections. Only transfer the best
+        // visible evidence per face, even when a batch shares many of the same neighbours.
+        var matchedFaceIds = candidateFaces.Select(static f => (long)f.Id).ToArray();
+        var bestDetectionsByFaceId = await db.Set<Detection>().AsNoTracking()
+            .Where(d => d.RefKind == "face" && d.RefId.HasValue && matchedFaceIds.Contains(d.RefId.Value))
+            .GroupBy(d => d.RefId!.Value)
+            .Select(g => g.OrderByDescending(d => d.Score).ThenByDescending(d => d.UpdatedAt).ThenBy(d => d.Id).First())
+            .ToDictionaryAsync(d => (int)d.RefId!.Value, cancellationToken);
 
-        var detections = await detectionRepository.FindAsync(new DetectionFilter
-        {
-            RefKind = "face",
-            RefIds = matchedFaceIds.Select(static id => (long)id).ToArray(),
-        }, cancellationToken);
+        return candidateFaces.ToDictionary(static c => c.Id, candidate => new CandidateFaceMatch(
+            candidate.Id, candidate.PerformerId!.Value,
+            candidate.Performer?.Name ?? $"Performer #{candidate.PerformerId.Value}",
+            candidate.Performer?.UpdatedAt,
+            !string.IsNullOrWhiteSpace(candidate.Performer?.ImageBlobId),
+            candidate.Performer?.RemoteIds.Count == 0,
+            candidate.UpdatedAt,
+            !string.IsNullOrWhiteSpace(candidate.CoverBlobId),
+            0f, bestDetectionsByFaceId.GetValueOrDefault(candidate.Id)));
+    }
 
-        var bestDetectionsByFaceId = detections
-            .GroupBy(static d => (int)d.RefId!.Value)
-            .ToDictionary(static g => g.Key, static g => g.OrderByDescending(static d => d.Score).ThenByDescending(static d => d.UpdatedAt).First());
-
-        var suggestionInputs = rawMatches
-            .Where(match => candidateFaceDict.ContainsKey(match.FaceId))
-            .Select(match =>
-            {
-                var candidate = candidateFaceDict[match.FaceId];
-                return new CandidateFaceMatch(
-                    candidate.Id, candidate.PerformerId!.Value,
-                    candidate.Performer?.Name ?? $"Performer #{candidate.PerformerId.Value}",
-                    candidate.Performer?.UpdatedAt,
-                    !string.IsNullOrWhiteSpace(candidate.Performer?.ImageBlobId),
-                    candidate.Performer?.RemoteIds.Count == 0,
-                    candidate.UpdatedAt,
-                    !string.IsNullOrWhiteSpace(candidate.CoverBlobId),
-                    match.Similarity,
-                    bestDetectionsByFaceId.GetValueOrDefault(candidate.Id));
-            })
+    private static IReadOnlyList<FaceSuggestionDto> BuildLocalSuggestions(
+        IReadOnlyList<RawFaceMatch> rawMatches, Dictionary<int, CandidateFaceMatch> candidates)
+    {
+        var suggestionInputs = rawMatches.Where(match => candidates.ContainsKey(match.FaceId))
+            .Select(match => candidates[match.FaceId] with { Similarity = match.Similarity })
             .ToArray();
 
         if (suggestionInputs.Length == 0) return [];
