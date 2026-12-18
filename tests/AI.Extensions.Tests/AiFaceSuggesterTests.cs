@@ -41,6 +41,44 @@ public sealed class AiFaceSuggesterTests
         }
     }
 
+    // Linking face 3 to performer 1: face 1 looks like it and its stored suggestion is weak, so it is re-scored;
+    // face 2 looks like it too but already has a suggestion no score from one more look could beat; face 4
+    // looks nothing like it. Unlinking face 3 instead re-scores the faces whose stored top is performer 1: with
+    // four faces every face is in every search's nearest 40, so face 4 counts too.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LinkChangesReScoreOnlyTheFacesTheyCanChange(bool unlink)
+    {
+        await using var provider = CreateProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        var computed = DateTime.UtcNow;
+        db.Performers.AddRange(new Performer { Id = 1, Name = "Linked" }, new Performer { Id = 2, Name = "Other" });
+        db.Faces.AddRange(
+            new Face { Id = 1, TopSuggestionComputedAt = computed, TopSuggestionLocalPerformerId = 2, TopSuggestionPerformerId = 2, TopSuggestionConfidence = 20 },
+            new Face { Id = 2, TopSuggestionComputedAt = computed, TopSuggestionLocalPerformerId = unlink ? 1 : 2, TopSuggestionPerformerId = unlink ? 1 : 2, TopSuggestionConfidence = 99 },
+            new Face { Id = 3, PerformerId = unlink ? null : 1 },
+            new Face { Id = 4, TopSuggestionComputedAt = computed, TopSuggestionLocalPerformerId = 1, TopSuggestionPerformerId = 1, TopSuggestionConfidence = 5 });
+        db.Embeddings.AddRange(CreateFaceEmbedding(1, [1, 0.05f]), CreateFaceEmbedding(2, [1, -0.05f]),
+            CreateFaceEmbedding(3, [1, 0]), CreateFaceEmbedding(4, [-1, 0]));
+        SeedSnapshotsFromEmbeddings(db);
+        await db.SaveChangesAsync();
+
+        var suggester = scope.ServiceProvider.GetRequiredService<AiFaceSuggester>();
+        var change = unlink ? new FaceLinkChange(3, 1, null) : new FaceLinkChange(3, null, 1);
+        var rescore = await suggester.FindFacesToRescoreAsync([change], CancellationToken.None);
+
+        Assert.Equal(unlink ? [2, 4] : [1], rescore.Order());
+    }
+
+    [Fact]
+    public void LocalScoreCeilingIsAtLeastAnyScoreWithThatBestSimilarity()
+    {
+        foreach (var best in new[] { 0.3f, 0.45f, 0.55f, 0.7f, 0.9f })
+            Assert.True(AiFaceSuggester.LocalScoreCeiling(best) >= AiFaceSuggester.Calibrate((best * 0.5f + best * 0.35f + 0.15f) * 100f, AiFaceSuggester.LocalCalibration));
+    }
+
     [Theory]
     [InlineData(46f, 47f, 82f)]
     [InlineData(51f, 49.5f, 98f)]
@@ -415,7 +453,8 @@ public sealed class AiFaceSuggesterTests
         });
         services.AddScoped<IEmbeddingService, EmbeddingService>();
         services.AddScoped<AiFaceReferencePerformerResolver>();
-        services.AddScoped<IFaceSuggester, AiFaceSuggester>();
+        services.AddScoped<AiFaceSuggester>();
+        services.AddScoped<IFaceSuggester>(static sp => sp.GetRequiredService<AiFaceSuggester>());
 
         return services.BuildServiceProvider();
     }

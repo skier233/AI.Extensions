@@ -94,6 +94,7 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         services.AddSingleton<IFaceSuggestionDecisionHandler, ExtensionFaceSuggestionDecisionHandler>();
         services.AddScoped<AiFaceSuggester>();
         services.AddSingleton<IFaceSuggester, ExtensionFaceSuggester>();
+        services.AddSingleton<IFaceLinkImpactProvider, ExtensionFaceLinkImpactProvider>();
         services.AddSingleton<IFaceOccurrenceEditor, ExtensionFaceOccurrenceEditor>();
         services.AddSingleton<IFaceMergeUndoer, AiFaceMergeUndoService>();
     }
@@ -120,6 +121,7 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         // the cross-extension exchange. Without publishing them the host falls back to the empty
         // suggester and no face ever lists a suggestion.
         PublishContributions<IFaceSuggester>(services);
+        PublishContributions<IFaceLinkImpactProvider>(services);
         PublishContributions<IFaceSuggestionDecisionHandler>(services);
         PublishContributions<IFaceLifecycleParticipant>(services);
         // Face occurrence editing (host-tracks / split / not-present) is surfaced by the host's own

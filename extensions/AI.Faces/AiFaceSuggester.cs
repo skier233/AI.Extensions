@@ -12,7 +12,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace AI.Faces;
 
-internal sealed class AiFaceSuggester(
+internal sealed partial class AiFaceSuggester(
     IFaceRepository faceRepository,
     IEmbeddingRepository embeddingRepository,
     IDetectionRepository detectionRepository,
