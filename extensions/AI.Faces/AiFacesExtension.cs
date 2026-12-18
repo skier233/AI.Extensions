@@ -133,6 +133,20 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         services.GetRequiredService<StoreBackedAiFacesSettingsStore>().Attach(Store);
         AiFacesSettingsRuntime.Attach(services.GetRequiredService<IAiFacesSettingsStore>());
         services.GetRequiredService<AiFaceReferencePackStore>().Attach(Store);
+        var suggestionScaleLogger = services.GetService<ILoggerFactory>()?.CreateLogger("AI.Faces.SuggestionScale");
+        var suggestionStore = Store;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await AiFaceSuggestionScale.UpgradeAsync(suggestionStore, services.GetRequiredService<IServiceScopeFactory>(), suggestionScaleLogger, CancellationToken.None);
+            }
+            catch (Exception exception)
+            {
+                suggestionScaleLogger?.LogWarning(exception,
+                    "Could not ask Cove to recompute face suggestions after their confidence changed meaning; stored ones keep old numbers until the next start");
+            }
+        }, CancellationToken.None);
         services.GetRequiredService<AiFaceReferenceSuggestionDecisionStore>().Attach(Store);
         services.GetRequiredService<AiFacePresenceSuppressionStore>().Attach(Store);
         services.GetRequiredService<AiFaceIdentityExclusionStore>().Attach(Store);
@@ -222,16 +236,19 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         var source = $"extension:{Id}";
         return
         [
-            new(WriteSettingsPermission, "AI Faces", "Change AI Faces settings.", Dangerous: true, Source: source, GrantToAdminsByDefault: true),
-            new(UploadReferencePermission, "AI Faces", "Upload and import AI.Faces .saie reference packs.", Dangerous: true, Source: source, GrantToAdminsByDefault: true),
-            new(DeleteReferencePermission, "AI Faces", "Remove the active AI.Faces reference pack.", Dangerous: true, Source: source, GrantToAdminsByDefault: true),
+            // Every AI Faces route needs faces.read, so the permissions to change what they show include it.
+            new(WriteSettingsPermission, "AI Faces", "Change AI Faces settings.", Dangerous: true, Implies: [Permissions.FacesRead], Source: source, GrantToAdminsByDefault: true),
+            new(UploadReferencePermission, "AI Faces", "Upload and import AI.Faces .saie reference packs.", Dangerous: true, Implies: [Permissions.FacesRead], Source: source, GrantToAdminsByDefault: true),
+            new(DeleteReferencePermission, "AI Faces", "Remove the active AI.Faces reference pack.", Dangerous: true, Implies: [Permissions.FacesRead], Source: source, GrantToAdminsByDefault: true),
             new(ApplyReferencePermission, "AI Faces", "Accept or reject AI.Faces reference identity suggestions.", Dangerous: true, Implies: [Cove.Core.Auth.Permissions.FacesWrite, Cove.Core.Auth.Permissions.PerformersWrite], Source: source, GrantToAdminsByDefault: true),
         ];
     }
 
     public override void MapEndpoints(IEndpointRouteBuilder endpoints)
     {
-        var group = endpoints.MapGroup("/api/ext/ai-faces").WithTags("AI.Faces");
+        // Deny by default: without Cove metadata the host lets an extension's routes through unauthenticated, which
+        // exposed the settings and reference packs to anonymous callers. Writes keep their own stricter checks.
+        var group = endpoints.MapGroup("/api/ext/ai-faces").WithTags("AI.Faces").RequireCovePermission(Permissions.FacesRead);
 
         group.MapGet("/evidence/repair", async (AiFaceEvidenceRepair repair, IJobService jobs, ICurrentPrincipalAccessor principal, CancellationToken ct) =>
         {
