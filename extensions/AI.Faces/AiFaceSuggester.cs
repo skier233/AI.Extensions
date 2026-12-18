@@ -1,3 +1,7 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Microsoft.Extensions.Caching.Memory;
 using Cove.Core.DTOs;
 using Cove.Core.Entities;
 using Cove.Core.Interfaces;
@@ -694,7 +698,22 @@ internal sealed class AiFaceSuggester(
     private static string? BuildFaceCoverUrl(int faceId, DateTime? updatedAt, bool hasCoverImage)
         => hasCoverImage && updatedAt.HasValue ? $"/api/faces/{faceId}/image?max=640&v={Uri.EscapeDataString(updatedAt.Value.ToString("o"))}" : null;
 
-    private static IEnumerable<RawReferenceMatch> FindNearestReferenceMatches(float[] sourceVector, SaieReferencePack pack, int candidateCount)
+    // A replacement archive gets a different immutable pack instance, even with the same pack ID.
+    // Only cache raw hits. Rejections, performer resolution and conflict ranking stay request-specific.
+    private static readonly ConditionalWeakTable<SaieReferencePack, MemoryCache> ReferenceNeighbors = new();
+
+    internal static IReadOnlyList<RawReferenceMatch> FindNearestReferenceMatches(float[] sourceVector, SaieReferencePack pack, int candidateCount)
+    {
+        var cache = ReferenceNeighbors.GetValue(pack, static _ => new MemoryCache(new MemoryCacheOptions { SizeLimit = 8192 }));
+        var hash = Convert.ToHexString(SHA256.HashData(MemoryMarshal.AsBytes(sourceVector.AsSpan())));
+        return cache.GetOrCreate((hash, candidateCount), entry =>
+        {
+            entry.Size = 1;
+            return ScanReferencePack(sourceVector, pack, candidateCount);
+        })!;
+    }
+
+    private static IReadOnlyList<RawReferenceMatch> ScanReferencePack(float[] sourceVector, SaieReferencePack pack, int candidateCount)
     {
         if (candidateCount <= 0) return [];
         var sourceNorm = SaieReferencePack.Norm(sourceVector);
@@ -704,9 +723,9 @@ internal sealed class AiFaceSuggester(
         {
             var similarity = pack.CosineSimilarityTo(ordinal, sourceVector, sourceNorm);
             if (similarity <= 0f) continue;
+            if (best.Count == candidateCount && similarity <= best[0].Similarity) continue;
             var match = new RawReferenceMatch(pack.Identities[ordinal], similarity);
             if (best.Count < candidateCount) { best.Add(match); best.Sort(static (l, r) => l.Similarity.CompareTo(r.Similarity)); continue; }
-            if (similarity <= best[0].Similarity) continue;
             best[0] = match;
             best.Sort(static (l, r) => l.Similarity.CompareTo(r.Similarity));
         }
@@ -718,7 +737,7 @@ internal sealed class AiFaceSuggester(
     private sealed record ReferenceScoreQuery(int FaceId, int PackIndex, SaieReferencePack Pack, float[] SourceVector);
 
     private sealed record RawFaceMatch(int FaceId, float Similarity);
-    private sealed record RawReferenceMatch(SaieReferenceIdentity Identity, float Similarity, int PackIndex = 0, SaieReferencePack? Pack = null);
+    internal sealed record RawReferenceMatch(SaieReferenceIdentity Identity, float Similarity, int PackIndex = 0, SaieReferencePack? Pack = null);
     private sealed record CandidateFaceMatch(int FaceId, int PerformerId, string PerformerName, DateTime? PerformerUpdatedAt, bool PerformerHasImage, bool PerformerIsLocalOnly, DateTime? FaceUpdatedAt, bool FaceHasCoverImage, float Similarity, Detection? Detection);
     private sealed record HostPerformerEvidence(int PerformerId, string PerformerName, DateTime? PerformerUpdatedAt, bool PerformerHasImage, bool PerformerIsLocalOnly, string HostKey);
 }

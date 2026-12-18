@@ -19,6 +19,20 @@ namespace AI.Extensions.Tests;
 public sealed class AiFaceSuggesterTests
 {
     [Fact]
+    public void ReferenceNeighborsReuseEqualVectorsOnlyWithinOnePack()
+    {
+        SaieReferencePack Pack(float[] centroid) => new(
+            new SaieManifest(1, "model", 2, "pack", null, 1, null),
+            [new SaieReferenceIdentity(0, "person", "Person", [], null, 1, 1, null)], centroid);
+        var pack = Pack([1, 0]);
+        var first = AiFaceSuggester.FindNearestReferenceMatches([1, 0], pack, 12);
+        Assert.Single(first);
+        Assert.Same(first, AiFaceSuggester.FindNearestReferenceMatches([1, 0], pack, 12));
+        Assert.Empty(AiFaceSuggester.FindNearestReferenceMatches([0, 1], pack, 12));
+        Assert.Empty(AiFaceSuggester.FindNearestReferenceMatches([1, 0], Pack([0, 1]), 12));
+    }
+
+    [Fact]
     public async Task SuggestAsync_RanksPerformersAndSuppressesRejectedMatches()
     {
         await using var provider = CreateProvider();
