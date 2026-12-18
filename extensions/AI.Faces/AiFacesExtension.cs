@@ -14,6 +14,7 @@ using Cove.Sdk;
 
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace AI.Faces;
 
@@ -100,6 +101,19 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
     public override async Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
     {
         _services = services;
+        // Build the snapshot search index off the startup path; until it exists the same queries scan exactly.
+        var anchorIndexLogger = services.GetService<ILoggerFactory>()?.CreateLogger("AI.Faces.AnchorIndex");
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await AiFaceAnchorSearch.EnsureIndexAsync(services.GetRequiredService<IServiceScopeFactory>(), anchorIndexLogger, CancellationToken.None);
+            }
+            catch (Exception exception)
+            {
+                anchorIndexLogger?.LogWarning(exception, "Could not build the face snapshot index; snapshot searches scan the table until it is built");
+            }
+        }, CancellationToken.None);
         PublishContributions<IAiCapabilityContributor>(services);
         // These contracts are consumed by Cove host services (FacesController, AiDataPurgeService),
         // which since the extensions-runtime redesign can only see sibling/extension services through
@@ -407,8 +421,18 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
             entity.Property(item => item.IdentityId).HasColumnName("identity_id");
             entity.Property(item => item.ModelKey).HasColumnName("model_key");
             entity.Property(item => item.QualityScore).HasColumnName("quality_score");
+            entity.Property(item => item.AssetId).HasColumnName("asset_id");
             entity.Property(item => item.Vector).HasColumnName("vector");
             entity.HasIndex(item => item.IdentityId);
+        });
+
+        modelBuilder.Entity<ExtAiFacesSeenTogetherEntity>(entity =>
+        {
+            entity.ToTable("ext_ai_faces_seen_together");
+            entity.HasKey(item => new { item.LeftFaceKey, item.RightFaceKey });
+            entity.Property(item => item.LeftFaceKey).HasColumnName("left_face_key");
+            entity.Property(item => item.RightFaceKey).HasColumnName("right_face_key");
+            entity.HasIndex(item => item.RightFaceKey);
         });
     }
 
@@ -459,6 +483,24 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         // stored before this column existed keep null until a run records a new best sample or sees the stored one.
         Migration("002_add_identity_cover_time", """
             ALTER TABLE ext_ai_faces_identity ADD COLUMN IF NOT EXISTS cover_observed_at_seconds double precision NULL;
+            """);
+
+        // Identity pairs seen in the same frame, kept so a later run never merges two people it once saw
+        // side by side. Keys are face keys rather than identity ids: a pair outlives a merge by moving to the
+        // surviving face, and a face the user merged in Cove keeps its identity row for undo.
+        Migration("003_add_seen_together_pairs", """
+            CREATE TABLE IF NOT EXISTS ext_ai_faces_seen_together (
+                left_face_key text NOT NULL,
+                right_face_key text NOT NULL,
+                PRIMARY KEY (left_face_key, right_face_key)
+            );
+            CREATE INDEX IF NOT EXISTS ix_ext_ai_faces_seen_together_right_face_key ON ext_ai_faces_seen_together (right_face_key);
+            """);
+
+        // Which file each anchor came from, so Cove's stored face vectors can be the anchors themselves, each
+        // attributed to the file it shows. Existing anchors keep null until a run or merge replaces them.
+        Migration("004_add_anchor_asset", """
+            ALTER TABLE ext_ai_faces_identity_anchor ADD COLUMN IF NOT EXISTS asset_id text NULL;
             """);
     }
 

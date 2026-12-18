@@ -69,7 +69,19 @@ internal sealed class ExtAiFacesIdentityAnchorEntity
 
     public double QualityScore { get; set; }
 
+    // The video or image the anchor was taken from (Cove asset key); null for anchors stored before 004.
+    public string? AssetId { get; set; }
+
     // Face embedding anchor. Column type is `vector` (pgvector) via CoveContext.ConfigureVectorStorage;
     // similarity candidate lookup runs over this column.
     public Vector Vector { get; set; } = new(Array.Empty<float>());
+}
+
+// Two identities detected in the same frame of some file, so two people. Stored canonically (left key sorts
+// first, ordinal ignoring case) so each pair has one row.
+internal sealed class ExtAiFacesSeenTogetherEntity
+{
+    public string LeftFaceKey { get; set; } = string.Empty;
+
+    public string RightFaceKey { get; set; } = string.Empty;
 }

@@ -638,6 +638,58 @@ public sealed class AiFacesPreparationServiceTests
     }
 
     [Fact]
+    public async Task Prepare_ReanalysisKeepsCoPerformersSeparate()
+    {
+        // Re-analysing the same video must not undo what the first run established. Before the fix the
+        // first reconciliation pass of the second run treated both stored identities as fragments of the
+        // video being processed and merged them at the relaxed same-asset floor, before this run's
+        // same-frame evidence existed, then minted a new face for the second performer.
+        var store = new InMemoryFaceIdentityStore();
+        var service = CreateService(store, ShortVideoPromotionSettings());
+        IReadOnlyList<AiCapabilityClaim> claims =
+        [
+            new AiCapabilityClaim("faces.video.detection", "Video Face Detection", AiMediaKinds.Video, "detection", "frame", "frames"),
+            new AiCapabilityClaim("faces.video.embedding", "Video Face Identity Embeddings", AiMediaKinds.Video, "embedding", "region", "regions", FromDetection: "face_detector_torchexport"),
+        ];
+
+        var result = new AiAnalyzeResult
+        {
+            MediaKind = AiMediaKinds.Video,
+            AssetId = "co-performers",
+            FrameIntervalSeconds = 1,
+            Frames =
+            [
+                CreateVideoFrame(
+                    1,
+                    1,
+                    [
+                        (new AiBoundingBox(0.10, 0.10, 0.30, 0.32), (IReadOnlyList<float>)new float[] { 1f, 0f }),
+                        (new AiBoundingBox(0.55, 0.10, 0.75, 0.32), (IReadOnlyList<float>)new float[] { 0.55f, 0.8351647f }),
+                    ]),
+                CreateVideoFrame(
+                    2,
+                    2,
+                    [
+                        (new AiBoundingBox(0.12, 0.10, 0.32, 0.32), (IReadOnlyList<float>)new float[] { 1f, 0f }),
+                        (new AiBoundingBox(0.57, 0.10, 0.77, 0.32), (IReadOnlyList<float>)new float[] { 0.55f, 0.8351647f }),
+                    ]),
+            ],
+        };
+
+        await service.PrepareAsync(AiTestData.CreateRequest(AiMediaKinds.Video, claims, result, "co-performers"));
+        var firstKeys = (await store.LoadAsync()).Identities.Select(static identity => identity.FaceKey).Order().ToArray();
+        Assert.Equal(2, firstKeys.Length);
+
+        var batch = await service.PrepareAsync(AiTestData.CreateRequest(AiMediaKinds.Video, claims, result, "co-performers"));
+        var snapshot = await store.LoadAsync();
+        Assert.Equal(firstKeys, snapshot.Identities.Select(static identity => identity.FaceKey).Order().ToArray());
+
+        Assert.Equal(2, snapshot.Identities.Count);
+        Assert.Equal(2, batch.Faces.Count);
+        Assert.Equal(2, batch.FaceAppearances.Count);
+    }
+
+    [Fact]
     public async Task Prepare_KeepsTwoFacesInOneImageSeparateWhenTheyLookAlike()
     {
         // An image is a single moment, so two detections in it are always two people — one shared frame
@@ -1746,6 +1798,7 @@ public sealed class AiFacesPreparationServiceTests
             => new()
             {
                 NextIdentityOrdinal = source.NextIdentityOrdinal,
+                SeenTogether = [.. source.SeenTogether],
                 Identities = source.Identities.Select(static identity => new StoredFaceIdentity
                 {
                     FaceKey = identity.FaceKey,

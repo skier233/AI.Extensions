@@ -53,7 +53,32 @@ internal sealed class AiFacesSettings
     // Two identities that are both already promoted (user-visible Cove faces) and share no asset can
     // still be the same person split across different videos. They merge only above this stricter
     // floor, since merging visible faces is a heavier action than merging provisional state.
-    public double ConsolidationPromotedSimilarityThreshold { get; set; } = 0.70;
+    //
+    // 0.60: replaying every stored face of a real library with no performer links, 0.70 merged no pair at
+    // all, so one person seen in many videos stayed many faces. 0.60 merged 283 pairs; of the 100 an answer
+    // key could check, none joined two people, and none joined faces seen in the same frame. 0.55 merged 730
+    // with 3 wrong, so 0.60 is the lowest floor that stayed clean.
+    public double ConsolidationPromotedSimilarityThreshold { get; set; } = 0.60;
+
+    /// <summary>
+    /// Which defaults the stored settings were last brought up to. Settings are stored whole, so a changed
+    /// default only reaches an existing install through <see cref="Upgrade"/>.
+    /// </summary>
+    public int SettingsRevision { get; set; } = CurrentSettingsRevision;
+
+    internal const int CurrentSettingsRevision = 1;
+
+    /// <summary>Moves values still at a superseded default to the new default; values the user chose stay.</summary>
+    public AiFacesSettings Upgrade()
+    {
+        if (SettingsRevision < 1 && Math.Abs(ConsolidationPromotedSimilarityThreshold - 0.70) < 1e-9)
+        {
+            ConsolidationPromotedSimilarityThreshold = 0.60;
+        }
+
+        SettingsRevision = CurrentSettingsRevision;
+        return this;
+    }
 
     // Two identities whose faces the user linked to the same performer are known to be one person, so they
     // merge at this lower floor instead of the promoted one. In a real library the same performer's looks
@@ -208,8 +233,15 @@ internal sealed class StoreBackedAiFacesSettingsStore : IAiFacesSettingsStore
             return new AiFacesSettings().Normalize();
         }
 
+        // A payload saved before revisions existed has none, so it reads as revision 0.
+        using var document = JsonDocument.Parse(payload);
         var settings = JsonSerializer.Deserialize<AiFacesSettings>(payload, SerializerOptions) ?? new AiFacesSettings();
-        return settings.Normalize();
+        if (!document.RootElement.TryGetProperty("settingsRevision", out _))
+        {
+            settings.SettingsRevision = 0;
+        }
+
+        return settings.Upgrade().Normalize();
     }
 
     public Task SaveAsync(AiFacesSettings settings, CancellationToken ct = default)

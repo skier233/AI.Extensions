@@ -29,6 +29,7 @@ public sealed class AiFaceSuggesterTests
             new Face { Id = 3, PerformerId = 1 }, new Face { Id = 4, PerformerId = 2 });
         db.Embeddings.AddRange(CreateFaceEmbedding(1, [1, 0]), CreateFaceEmbedding(2, [0, 1]),
             CreateFaceEmbedding(3, [0.9f, 0.1f]), CreateFaceEmbedding(4, [0.1f, 0.9f]));
+        SeedSnapshotsFromEmbeddings(db);
         await db.SaveChangesAsync();
 
         var suggester = scope.ServiceProvider.GetRequiredService<IFaceSuggester>();
@@ -38,6 +39,20 @@ public sealed class AiFaceSuggesterTests
             Assert.Equal(id, results[id][0].PerformerId);
             Assert.Equal(id + 2, Assert.Single(results[id][0].Evidence).FaceId);
         }
+    }
+
+    [Theory]
+    [InlineData(46f, 47f, 82f)]
+    [InlineData(51f, 49.5f, 98f)]
+    public void CalibrationPutsBothSourcesOnTheMeasuredScale(float localRaw, float referenceRaw, float lowest)
+    {
+        // Equal raw scores meant very different odds per source; calibrated, both read the measured share right.
+        var local = AiFaceSuggester.Calibrate(localRaw, AiFaceSuggester.LocalCalibration);
+        var reference = AiFaceSuggester.Calibrate(referenceRaw, AiFaceSuggester.ReferenceCalibration);
+        Assert.InRange(local, lowest - 5f, 99f);
+        Assert.True(reference < local);
+        Assert.True(AiFaceSuggester.Calibrate(100f, AiFaceSuggester.LocalCalibration) < 100f);
+        Assert.Equal(0f, AiFaceSuggester.Calibrate(0f, AiFaceSuggester.ReferenceCalibration));
     }
 
     [Fact]
@@ -82,6 +97,7 @@ public sealed class AiFaceSuggesterTests
                 CreateFaceDetection(3, DetectionHostType.Video, 202, 0.93f, observedAtSec: 14.0),
                 CreateFaceDetection(4, DetectionHostType.Image, 303, 0.88f));
 
+            SeedSnapshotsFromEmbeddings(db);
             await db.SaveChangesAsync();
         }
 
@@ -194,6 +210,7 @@ public sealed class AiFaceSuggesterTests
                 CreateFaceDetection(1, DetectionHostType.Video, 3077, 0.97f, observedAtSec: 5.0),
                 CreateFaceDetection(2, DetectionHostType.Video, 4040, 0.62f, observedAtSec: 12.0));
 
+            SeedSnapshotsFromEmbeddings(db);
             await db.SaveChangesAsync();
         }
 
@@ -309,6 +326,7 @@ public sealed class AiFaceSuggesterTests
                 CreateFaceEmbedding(2, [0f, 1f]),
                 CreateFaceEmbedding(3, [0.8f, 0.6f]));
 
+            SeedSnapshotsFromEmbeddings(db);
             await db.SaveChangesAsync();
         }
 
@@ -400,6 +418,31 @@ public sealed class AiFaceSuggesterTests
         services.AddScoped<IFaceSuggester, AiFaceSuggester>();
 
         return services.BuildServiceProvider();
+    }
+
+    // Local suggestions search face snapshots (AI Faces' anchors). Give each face with seeded Cove vectors an
+    // identity whose snapshots are those vectors, as a run would have stored them.
+    private static void SeedSnapshotsFromEmbeddings(CoveContext db)
+    {
+        var faces = db.ChangeTracker.Entries<Face>().Select(static entry => entry.Entity).ToDictionary(static face => face.Id);
+        foreach (var group in db.ChangeTracker.Entries<Embedding>().Select(static entry => entry.Entity)
+                     .Where(static embedding => embedding.HostType == EmbeddingHostType.Face).GroupBy(static embedding => embedding.HostId))
+        {
+            var face = faces[group.Key];
+            face.PrimarySourceKey ??= $"face-{face.Id:0000}";
+            var identity = new StoredFaceIdentity
+            {
+                FaceKey = face.PrimarySourceKey,
+                LifecycleStatus = StoredFaceIdentityLifecycle.Promoted,
+                Anchors = group.Select(static embedding => new StoredFaceAnchor
+                {
+                    ModelKey = "face_embedding_torchexport",
+                    QualityScore = 20,
+                    Vector = [.. embedding.Vector.ToArray()],
+                }).ToList(),
+            };
+            db.Set<ExtAiFacesIdentityEntity>().Add(DbFaceIdentityStore.NewEntity(identity, DateTime.UtcNow));
+        }
     }
 
     private static Embedding CreateFaceEmbedding(int faceId, IReadOnlyList<float> vector)

@@ -8,6 +8,34 @@ namespace AI.Extensions.Tests;
 
 public sealed class AiFacesSettingsTests
 {
+    [Theory]
+    [InlineData(0.70, 0.60)]
+    [InlineData(0.66, 0.66)]
+    public async Task LoadAsync_MovesTheOldPromotedMergeDefaultButKeepsAChosenValue(double stored, double expected)
+    {
+        var extensionStore = new TestExtensionStore();
+        await extensionStore.SetAsync("settings", $$"""{"consolidationPromotedSimilarityThreshold":{{stored.ToString(System.Globalization.CultureInfo.InvariantCulture)}}}""");
+        var store = new StoreBackedAiFacesSettingsStore();
+        store.Attach(extensionStore);
+
+        var settings = await store.LoadAsync();
+
+        Assert.Equal(expected, settings.ConsolidationPromotedSimilarityThreshold);
+        Assert.Equal(AiFacesSettings.CurrentSettingsRevision, settings.SettingsRevision);
+    }
+
+    [Fact]
+    public async Task LoadAsync_LeavesAnUpgradedChoiceOfTheOldDefaultAlone()
+    {
+        // Someone who sets 0.70 after the upgrade meant it.
+        var extensionStore = new TestExtensionStore();
+        var store = new StoreBackedAiFacesSettingsStore();
+        store.Attach(extensionStore);
+        await store.SaveAsync(new AiFacesSettings { ConsolidationPromotedSimilarityThreshold = 0.70 });
+
+        Assert.Equal(0.70, (await store.LoadAsync()).ConsolidationPromotedSimilarityThreshold);
+    }
+
     [Fact]
     public void WithChanges_KeepsEverySettingTheChangesDoNotName()
     {
@@ -45,6 +73,29 @@ public sealed class AiFacesSettingsTests
         using var wrongType = JsonDocument.Parse("""{"identityMatchThreshold":"high"}""");
         Assert.Throws<JsonException>(() => new AiFacesSettings().WithChanges(wrongType.RootElement));
     }
+
+    private sealed class TestExtensionStore : Cove.Plugins.IExtensionStore
+    {
+        private readonly Dictionary<string, string> _values = new(StringComparer.Ordinal);
+
+        public Task<string?> GetAsync(string key, CancellationToken ct = default)
+            => Task.FromResult(_values.TryGetValue(key, out var value) ? value : null);
+
+        public Task SetAsync(string key, string value, CancellationToken ct = default)
+        {
+            _values[key] = value;
+            return Task.CompletedTask;
+        }
+
+        public Task DeleteAsync(string key, CancellationToken ct = default)
+        {
+            _values.Remove(key);
+            return Task.CompletedTask;
+        }
+
+        public Task<Dictionary<string, string>> GetAllAsync(CancellationToken ct = default)
+            => Task.FromResult(new Dictionary<string, string>(_values, StringComparer.Ordinal));
+    }
 }
 
 public sealed class AiFacesTaskContextTests
@@ -66,4 +117,5 @@ public sealed class AiFacesTaskContextTests
         Assert.Null(seenByWork);
         Assert.Equal("the user who started the task", Caller.Value);
     }
+
 }

@@ -670,6 +670,7 @@ internal sealed class AiFaceSplitService(
                 ModelKey = anchor.ModelKey,
                 QualityScore = anchor.QualityScore,
                 Vector = [.. anchor.Vector],
+                AssetId = anchor.AssetId,
             });
         }
 

@@ -11,26 +11,57 @@ namespace AI.Faces;
 ///
 /// Greedy coverage: repeatedly keep the candidate that resembles (at <c>coverageSimilarity</c> or above) the
 /// most targets not yet resembled by a kept one, preferring higher quality on ties; once no candidate adds
-/// anything, the remaining slots go to the highest-quality candidates left.
+/// anything, the remaining slots up to <c>fillTo</c> go to the highest-quality candidates left.
+///
+/// A face's limit is not flat. Up to <see cref="BaseAnchors"/> it keeps what it has; beyond that it keeps an
+/// anchor only while that anchor covers a look no kept anchor resembles, up to <see cref="MaxAnchors"/>. A face
+/// seen in one or two files rarely has more than a dozen looks, so it stays near <see cref="BaseAnchors"/>. A face
+/// formed by merging several faces of one performer keeps every look the parts brought. Measured on a real
+/// library, holding out one face of each performer with three or more faces: a merged face capped at twelve
+/// anchors recognised 63.6% of the held-out face's tracks, against 70.2% for the faces kept apart; this rule
+/// (coverage at 0.75, at most 64) recognised 68.1%, kept a median of 17 anchors, and matched no other person.
 /// </summary>
 internal static class AiFaceAnchorSelector
 {
-    public const int MaxAnchors = 12;
+    /// <summary>Anchors a face keeps regardless of whether each covers a new look.</summary>
+    public const int BaseAnchors = 12;
+
+    /// <summary>Ceiling for a face with many distinct looks, such as one merged from several faces.</summary>
+    public const int MaxAnchors = 64;
+
+    /// <summary>An anchor at or above this cosine to a target already stands for that look.</summary>
+    public const double LookSimilarity = 0.75;
+
+    /// <summary>The production rule: every distinct look up to <see cref="MaxAnchors"/>, at least <see cref="BaseAnchors"/>.</summary>
+    public static List<StoredFaceAnchor> SelectForIdentity(IReadOnlyList<StoredFaceAnchor> candidates)
+        => SelectForIdentity(candidates, candidates.Select(static anchor => (IReadOnlyList<float>)anchor.Vector).ToArray());
+
+    public static List<StoredFaceAnchor> SelectForIdentity(IReadOnlyList<StoredFaceAnchor> candidates, IReadOnlyList<IReadOnlyList<float>> targets)
+        => SelectForCoverage(candidates, targets, LookSimilarity, MaxAnchors, BaseAnchors);
 
     /// <summary>Selects from candidates that are also the targets: the face's own pool of anchors.</summary>
     public static List<StoredFaceAnchor> SelectForCoverage(
         IReadOnlyList<StoredFaceAnchor> candidates,
         double coverageSimilarity,
-        int maxAnchors = MaxAnchors)
+        int maxAnchors = BaseAnchors)
         => SelectForCoverage(candidates, candidates.Select(static anchor => (IReadOnlyList<float>)anchor.Vector).ToArray(), coverageSimilarity, maxAnchors);
 
     public static List<StoredFaceAnchor> SelectForCoverage(
         IReadOnlyList<StoredFaceAnchor> candidates,
         IReadOnlyList<IReadOnlyList<float>> targets,
         double coverageSimilarity,
-        int maxAnchors = MaxAnchors)
+        int maxAnchors = BaseAnchors)
+        => SelectForCoverage(candidates, targets, coverageSimilarity, maxAnchors, fillTo: maxAnchors);
+
+    public static List<StoredFaceAnchor> SelectForCoverage(
+        IReadOnlyList<StoredFaceAnchor> candidates,
+        IReadOnlyList<IReadOnlyList<float>> targets,
+        double coverageSimilarity,
+        int maxAnchors,
+        int fillTo)
     {
-        if (candidates.Count <= maxAnchors)
+        fillTo = Math.Min(fillTo, maxAnchors);
+        if (candidates.Count <= fillTo)
         {
             return [.. candidates];
         }
@@ -87,11 +118,11 @@ internal static class AiFaceAnchorSelector
         }
 
         // Nothing left adds coverage (the kept anchors already resemble every target): fill the remaining
-        // slots by quality, so a face never holds fewer anchors than it could.
+        // slots up to the base by quality, so a face never holds fewer anchors than the base allows.
         chosen.AddRange(Enumerable.Range(0, candidates.Count)
             .Where(candidate => !taken[candidate])
             .OrderByDescending(candidate => candidates[candidate].QualityScore)
-            .Take(maxAnchors - chosen.Count));
+            .Take(Math.Max(0, fillTo - chosen.Count)));
 
         return chosen.Select(candidate => candidates[candidate]).ToList();
     }

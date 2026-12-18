@@ -30,7 +30,6 @@ internal sealed class AiFacePreparationService
     private const double IdentityAnchorDuplicateSimilarity = 0.975;
     private const double SameAssetIdentityMatchRelaxation = 0.07;
     private const int MaxRepresentativeEmbeddings = 6;
-    private const int MaxAnchorsPerIdentity = 12;
     private const int MaxAssetIdsPerIdentity = 32;
     private const double CoverBoxMatchTolerance = 0.0001;
 
@@ -110,6 +109,12 @@ internal sealed class AiFacePreparationService
             : await _exclusionStore.LoadAsync(ct);
         await using var transaction = await _store.BeginIncrementalAsync(candidateVectors, candidateReferenceIds, CandidateK, ct);
         var snapshot = transaction.Snapshot;
+        if (snapshot.SeenTogether.Count > 0)
+        {
+            // Stored same-frame pairs veto matching a track onto an identity, exactly like a user's split.
+            userExclusions = userExclusions.With(snapshot.SeenTogether);
+        }
+
         // A user who linked two faces to different performers said they are different people, so a run never
         // merges them however alike they look. The links only keep identities apart here: lowering the merge
         // floor for faces of one performer is the merge task's job, which screens out doubtful links first.
@@ -129,12 +134,17 @@ internal sealed class AiFacePreparationService
         // Per-asset: skip whole-snapshot reference re-matching (the dominant cost with a large pack). The
         // assignment loop below reference-matches this image's own faces; loaded candidates are already
         // settled. Pack-import backfill still does the full re-match.
+        //
+        // This pass runs before this run's same-frame evidence exists, so it must not use the relaxed
+        // same-asset floors. On a re-analysis both co-performers already carry this asset id, and the
+        // relaxation would merge them here, where nothing can veto it. Only the final pass, which knows
+        // which identities share frames in this asset, may relax.
         var initialReconciliation = _identityReconciler.Reconcile(
             snapshot,
             referencePack,
             settings,
             applyReferenceMatches: false,
-            new AiFaceReconciliationContext(userExclusions, request.Context.AssetId, linkedPerformers) { LinksLowerMergeFloor = false });
+            new AiFaceReconciliationContext(userExclusions, CurrentAssetId: null, linkedPerformers) { LinksLowerMergeFloor = false });
 
         userExclusions = userExclusions.Remap(initialReconciliation.MergedFaceKeyMap);
         var emittedFaces = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -240,7 +250,7 @@ internal sealed class AiFacePreparationService
             }
 
             referenceApplied = TryApplyReferenceMatch(identity, referenceMatch);
-            UpdateIdentity(identity, request, track, identityEmbeddings, settings.IdentityMatchThreshold);
+            UpdateIdentity(identity, request, track, identityEmbeddings);
             if (TryPromoteIdentity(request, identity, track, settings, referenceApplied))
             {
                 promotedIdentityCount++;
@@ -260,11 +270,15 @@ internal sealed class AiFacePreparationService
         // their embeddings say. Hand that to reconciliation so it cannot merge them, and so the relaxed
         // same-asset floors — which exist for one performer fragmented across clusters — cannot fire on
         // a pair that is provably not that.
-        var assetExclusions = AiFaceIdentityExclusions.FromPairs(BuildConcurrentIdentityPairs(coOccurrence, footprintByFaceKey));
+        var concurrentPairs = BuildConcurrentIdentityPairs(coOccurrence, footprintByFaceKey).ToArray();
+        var assetExclusions = AiFaceIdentityExclusions.FromPairs(concurrentPairs);
         var reconciliationContext = new AiFaceReconciliationContext(
             userExclusions.IsEmpty ? assetExclusions : assetExclusions.With(userExclusions.Pairs),
             request.Context.AssetId,
             linkedPerformers) { LinksLowerMergeFloor = false };
+        // Keep the proof for later runs. Without it, the next file these two people appear in apart would
+        // be free to merge them at the ordinary floors, because this file's frames are not looked at again.
+        snapshot.AddSeenTogether(concurrentPairs);
         var finalReconciliation = _identityReconciler.Reconcile(
             snapshot, referencePack, settings, applyReferenceMatches: false, reconciliationContext);
 
@@ -1206,7 +1220,7 @@ internal sealed class AiFacePreparationService
         return snapshot.Identities.FirstOrDefault(candidate => string.Equals(candidate.FaceKey, identity.FaceKey, StringComparison.OrdinalIgnoreCase));
     }
 
-    private static void UpdateIdentity(StoredFaceIdentity identity, AiDispatchRequest request, PreparedFaceTrack track, IReadOnlyList<RepresentativeFaceEmbedding> anchors, double anchorCoverageSimilarity)
+    private static void UpdateIdentity(StoredFaceIdentity identity, AiDispatchRequest request, PreparedFaceTrack track, IReadOnlyList<RepresentativeFaceEmbedding> anchors)
     {
         var assetId = request.Context.AssetId;
         identity.ObservationCount += track.Samples.Count;
@@ -1250,12 +1264,13 @@ internal sealed class AiFacePreparationService
                 ModelKey = anchor.ModelKey,
                 QualityScore = anchor.QualityScore,
                 Vector = anchor.Vector.ToList(),
+                AssetId = assetId,
             });
         }
 
         // Keep the anchors that between them resemble the most of the face's anchors, not the sharpest, so a
         // newly seen look of the face is not dropped for one more close-up of a look it already knows.
-        identity.Anchors = AiFaceAnchorSelector.SelectForCoverage(identity.Anchors, anchorCoverageSimilarity, MaxAnchorsPerIdentity);
+        identity.Anchors = AiFaceAnchorSelector.SelectForIdentity(identity.Anchors);
     }
 
     private static void RememberIdentityAsset(StoredFaceIdentity identity, string assetId)

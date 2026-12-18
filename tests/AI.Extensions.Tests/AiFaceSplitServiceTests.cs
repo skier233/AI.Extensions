@@ -518,6 +518,7 @@ public sealed class AiFaceSplitServiceTests
             => new()
             {
                 NextIdentityOrdinal = source.NextIdentityOrdinal,
+                SeenTogether = [.. source.SeenTogether],
                 Identities = source.Identities.Where(identity => keys.Contains(identity.FaceKey)).Select(static identity => new StoredFaceIdentity
                 {
                     FaceKey = identity.FaceKey,

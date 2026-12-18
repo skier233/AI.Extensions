@@ -112,7 +112,7 @@ public sealed class AiFaceIdentityReconcilerTests
             Identities =
             [
                 CreatePromotedIdentity("face-0001", [1f, 0f]),
-                CreatePromotedIdentity("face-0002", [0.6f, 0.8f]),
+                CreatePromotedIdentity("face-0002", [0.55f, 0.8351647f]),
             ],
         };
 
@@ -588,6 +588,39 @@ public sealed class AiFaceIdentityReconcilerTests
             AiFaceIdentityExclusions.Empty,
             CurrentAssetId: null,
             AiFaceLinkedPerformers.FromLinks(links.Select(static link => new KeyValuePair<string, int>(link.FaceKey, link.PerformerId))));
+
+    [Fact]
+    public void Reconcile_NeverMergesIdentitiesStoredAsSeenTogether()
+    {
+        // Close enough to merge at the promoted floor, but an earlier file showed both in one frame.
+        var left = CreatePromotedIdentity("face-a", [1f, 0f]);
+        var right = CreatePromotedIdentity("face-b", [0.95f, 0.3122499f]);
+        var snapshot = new FaceIdentitySnapshot { NextIdentityOrdinal = 3, Identities = [left, right] };
+        snapshot.AddSeenTogether([new AiFaceIdentityExclusionPair("face-b", "face-a")]);
+
+        var report = new AiFaceIdentityReconciler().Reconcile(snapshot, null, new AiFacesSettings(), applyReferenceMatches: false);
+
+        Assert.Equal(0, report.MergedIdentityCount);
+        Assert.Equal(2, snapshot.Identities.Count);
+    }
+
+    [Fact]
+    public void Reconcile_MovesSeenTogetherPairsOntoTheSurvivingIdentity()
+    {
+        // face-c merges into face-a; face-b was seen with face-c, so it is now known to differ from face-a.
+        var survivor = CreatePromotedIdentity("face-a", [1f, 0f]);
+        survivor.ObservationCount = 10;
+        var other = CreatePromotedIdentity("face-b", [0f, 1f]);
+        var duplicate = CreatePromotedIdentity("face-c", [0.99f, 0.1410674f]);
+        var snapshot = new FaceIdentitySnapshot { NextIdentityOrdinal = 4, Identities = [survivor, other, duplicate] };
+        snapshot.AddSeenTogether([new AiFaceIdentityExclusionPair("face-b", "face-c")]);
+
+        var report = new AiFaceIdentityReconciler().Reconcile(snapshot, null, new AiFacesSettings(), applyReferenceMatches: false);
+
+        Assert.Equal(1, report.MergedIdentityCount);
+        Assert.Equal("face-a", report.MergedFaceKeyMap["face-c"]);
+        Assert.Equal([new AiFaceIdentityExclusionPair("face-a", "face-b")], snapshot.SeenTogether);
+    }
 
     private static StoredFaceIdentity CreatePromotedIdentity(
         string faceKey,

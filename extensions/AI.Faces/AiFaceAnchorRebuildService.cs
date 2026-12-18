@@ -11,8 +11,10 @@ namespace AI.Faces;
 internal sealed record AiFaceAnchorRebuildResult(int FaceCount, int RebuiltFaceCount);
 
 /// <summary>
-/// Rebuilds every face's snapshots (anchors) from all of its stored track embeddings, choosing the twelve
-/// that between them resemble the most of the face's tracks (<see cref="AiFaceAnchorSelector"/>).
+/// Rebuilds every face's snapshots (anchors) from all of its stored track embeddings, keeping every look the
+/// tracks show up to the selector's ceiling (<see cref="AiFaceAnchorSelector.SelectForIdentity(IReadOnlyList{StoredFaceAnchor}, IReadOnlyList{IReadOnlyList{float}})"/>).
+/// Faces merged before that ceiling existed were cut to twelve snapshots; their tracks are still in Cove, so a
+/// rebuild gives them back the looks the merge dropped.
 ///
 /// An AI run only ever sees a face's current snapshots and the track in hand, so a face whose snapshots were
 /// trimmed by quality for a long time cannot win back the looks it dropped. Cove keeps one embedding per
@@ -102,7 +104,7 @@ internal sealed class AiFaceAnchorRebuildService(IServiceScopeFactory scopeFacto
         var dimension = identity.Anchors.FirstOrDefault()?.Vector.Count;
         var modelKey = identity.Anchors.FirstOrDefault()?.ModelKey ?? string.Empty;
         var tracks = embeddings
-            .Select(static embedding => (Unit: embedding.Vector.ToArray(), Norm: ReadNorm(embedding.Meta)))
+            .Select(static embedding => (Unit: embedding.Vector.ToArray(), Norm: ReadNorm(embedding.Meta), AssetId: ReadAssetId(embedding.Meta)))
             .Where(track => track.Unit.Length > 0 && (dimension is null || track.Unit.Length == dimension))
             .ToList();
         if (tracks.Count == 0)
@@ -120,10 +122,11 @@ internal sealed class AiFaceAnchorRebuildService(IServiceScopeFactory scopeFacto
                     ModelKey = modelKey,
                     QualityScore = track.Norm,
                     Vector = track.Unit.Select(value => (float)(value * track.Norm)).ToList(),
+                    AssetId = track.AssetId,
                 }))
             .ToList();
         IReadOnlyList<IReadOnlyList<float>> targets = [.. identity.Anchors.Select(static anchor => anchor.Vector), .. tracks.Select(static track => track.Unit)];
-        var selected = AiFaceAnchorSelector.SelectForCoverage(candidates, targets, settings.IdentityMatchThreshold);
+        var selected = AiFaceAnchorSelector.SelectForIdentity(candidates, targets);
         if (selected.Count == identity.Anchors.Count && selected.All(identity.Anchors.Contains))
         {
             return false;
@@ -132,6 +135,14 @@ internal sealed class AiFaceAnchorRebuildService(IServiceScopeFactory scopeFacto
         identity.Anchors = selected;
         return true;
     }
+
+    internal static string? ReadAssetId(JsonDocument? meta)
+        => meta is not null
+           && meta.RootElement.ValueKind == JsonValueKind.Object
+           && meta.RootElement.TryGetProperty("assetId", out var value)
+           && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
 
     // Cove stores the norm as a string in the embedding metadata; an embedding without one is never a candidate.
     internal static double ReadNorm(JsonDocument? meta)

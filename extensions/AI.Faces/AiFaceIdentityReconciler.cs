@@ -3,7 +3,6 @@ namespace AI.Faces;
 internal sealed class AiFaceIdentityReconciler
 {
     private const double DuplicateAnchorSimilarity = 0.975;
-    private const int MaxAnchorsPerIdentity = 12;
     private const int MaxAssetIdsPerIdentity = 32;
 
     // applyReferenceMatches re-scores every (still-unreferenced) identity's anchors against every
@@ -20,6 +19,13 @@ internal sealed class AiFaceIdentityReconciler
         AiFaceReconciliationContext? context = null)
     {
         var resolvedContext = context ?? AiFaceReconciliationContext.Unscoped;
+        if (snapshot.SeenTogether.Count > 0)
+        {
+            // Faces seen in the same frame of any earlier file are two people. That evidence is stored with
+            // the identities, so it holds on every later run, not only while that file is being processed.
+            resolvedContext = resolvedContext with { Exclusions = resolvedContext.Exclusions.With(snapshot.SeenTogether) };
+        }
+
         var referencePromotions = applyReferenceMatches ? ApplyReferenceMatches(snapshot, referencePack, settings) : 0;
         var mergedFaceKeyMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var merges = MergeSimilarIdentities(snapshot, settings, resolvedContext, mergedFaceKeyMap);
@@ -176,9 +182,10 @@ internal sealed class AiFaceIdentityReconciler
 
                 var target = ChooseMergeTarget(source, best!, context);
                 var duplicate = ReferenceEquals(target, source) ? best! : source;
-                MergeInto(target, duplicate, settings.IdentityMatchThreshold);
+                MergeInto(target, duplicate);
                 var targetGainedLink = context.LinkedPerformers?.Fold(duplicate.FaceKey, target.FaceKey) ?? false;
                 snapshot.Identities.Remove(duplicate);
+                snapshot.FoldSeenTogether(duplicate.FaceKey, target.FaceKey);
                 mergedFaceKeyMap[duplicate.FaceKey] = target.FaceKey;
                 foreach (var key in mergedFaceKeyMap.Keys.ToArray())
                 {
@@ -298,7 +305,7 @@ internal sealed class AiFaceIdentityReconciler
         return left.QualityScore >= right.QualityScore ? left : right;
     }
 
-    private static void MergeInto(StoredFaceIdentity target, StoredFaceIdentity duplicate, double anchorCoverageSimilarity)
+    private static void MergeInto(StoredFaceIdentity target, StoredFaceIdentity duplicate)
     {
         if (string.IsNullOrWhiteSpace(target.Label))
         {
@@ -346,12 +353,13 @@ internal sealed class AiFaceIdentityReconciler
                 ModelKey = anchor.ModelKey,
                 QualityScore = anchor.QualityScore,
                 Vector = anchor.Vector.ToList(),
+                AssetId = anchor.AssetId,
             });
         }
 
         // Keep the anchors that between them resemble the most of the pooled ones, not the sharpest: the
         // duplicate often brings the only anchor of a look the target has not seen.
-        target.Anchors = AiFaceAnchorSelector.SelectForCoverage(target.Anchors, anchorCoverageSimilarity, MaxAnchorsPerIdentity);
+        target.Anchors = AiFaceAnchorSelector.SelectForIdentity(target.Anchors);
     }
 
     private static bool ShouldUseDuplicateCover(StoredFaceIdentity target, StoredFaceIdentity duplicate)

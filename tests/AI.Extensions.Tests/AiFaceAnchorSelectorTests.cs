@@ -59,6 +59,42 @@ public sealed class AiFaceAnchorSelectorTests
         Assert.Equal([covering, sharp], selected);
     }
 
+    [Fact]
+    public void SelectForIdentity_KeepsEveryDistinctLookBeyondTheBase()
+    {
+        // Twenty mutually distinct looks, as a face merged from several faces of one performer has: each
+        // covers a look nothing else does, so all stay.
+        var looks = Enumerable.Range(0, 20).Select(index => Anchor(Basis(index, 32), quality: 10)).ToList();
+
+        Assert.Equal(20, AiFaceAnchorSelector.SelectForIdentity(looks).Count);
+    }
+
+    [Fact]
+    public void SelectForIdentity_TrimsNearDuplicatesToTheBase()
+    {
+        // Thirty shots of one look: nothing beyond the base adds a look, so the face keeps the base count.
+        var shots = Enumerable.Range(0, 30).Select(index => Anchor([1f, 0.001f * index, 0f], quality: index)).ToList();
+
+        var selected = AiFaceAnchorSelector.SelectForIdentity(shots);
+
+        Assert.Equal(AiFaceAnchorSelector.BaseAnchors, selected.Count);
+    }
+
+    [Fact]
+    public void SelectForIdentity_StopsAtTheCeiling()
+    {
+        var looks = Enumerable.Range(0, 80).Select(index => Anchor(Basis(index, 96), quality: 10)).ToList();
+
+        Assert.Equal(AiFaceAnchorSelector.MaxAnchors, AiFaceAnchorSelector.SelectForIdentity(looks).Count);
+    }
+
+    private static float[] Basis(int index, int dimensions)
+    {
+        var vector = new float[dimensions];
+        vector[index] = 1f;
+        return vector;
+    }
+
     private static StoredFaceAnchor Anchor(float[] vector, double quality)
         => new() { ModelKey = "m", QualityScore = quality, Vector = [.. vector] };
 }
