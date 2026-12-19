@@ -30,7 +30,6 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
 
     // Published by Cove after a user links faces to a performer (the event's entity is the performer). Matched by
     // name, so this builds against Cove releases that never send it; there it simply never arrives.
-    public const string PerformerFacesLinkedEvent = "performer.faces-linked";
 
     private IServiceProvider? _services;
 
@@ -72,8 +71,6 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         services.AddHttpClient();
         services.AddSingleton<AiFaceLinkedPerformerConsolidationService>();
         services.AddSingleton<IHeldFaceReview>(sp => sp.GetRequiredService<AiFaceLinkedPerformerConsolidationService>());
-        services.AddSingleton<AiFaceLinkedPerformerMergeQueue>();
-        services.AddSingleton<IFaceConsolidationStatusProvider>(sp => sp.GetRequiredService<AiFaceLinkedPerformerMergeQueue>());
         services.AddSingleton<IFaceReviewEvidenceProvider, AiFaceReviewEvidenceProvider>();
         services.AddSingleton<AiFaceAnchorRebuildService>();
         services.AddSingleton(static services => new AiFacePreparationService(
@@ -128,7 +125,6 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         // FacesController at /api/faces/..., so its UI never has to know which extension provides it.
         PublishContributions<IFaceOccurrenceEditor>(services);
         PublishContributions<IFaceMergeUndoer>(services);
-        PublishContributions<IFaceConsolidationStatusProvider>(services);
         PublishContributions<IHeldFaceReview>(services);
         PublishContributions<IFaceReviewEvidenceProvider>(services);
         services.GetRequiredService<StoreBackedFaceIdentityStateStore>().Attach(Store);
@@ -154,23 +150,8 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         services.GetRequiredService<AiFaceIdentityExclusionStore>().Attach(Store);
         services.GetRequiredService<AiFaceDoubtfulLinkStore>().Attach(Store);
         services.GetRequiredService<AiFaceMergeRecordStore>().Attach(Store);
-        await services.GetRequiredService<AiFaceLinkedPerformerMergeQueue>().RestoreAsync(Store, ct);
-    }
-
-    public override Task ShutdownAsync(CancellationToken ct = default)
-        => _services?.GetRequiredService<AiFaceLinkedPerformerMergeQueue>().StopAsync(ct) ?? Task.CompletedTask;
-
-    protected override void DefineEventHandlers()
-        => OnEvent(PerformerFacesLinkedEvent, OnPerformerFacesLinkedAsync);
-
-    private Task OnPerformerFacesLinkedAsync(ExtensionEvent evt, CancellationToken ct)
-    {
-        if (string.Equals(evt.EntityType, "performer", StringComparison.OrdinalIgnoreCase))
-        {
-            return _services?.GetRequiredService<AiFaceLinkedPerformerMergeQueue>().RequestAsync(evt.EntityId) ?? Task.CompletedTask;
-        }
-
-        return Task.CompletedTask;
+        // Linking no longer merges a performer's faces automatically; drop checks an earlier version left waiting.
+        await Store.DeleteAsync("pending-linked-performer-checks", ct);
     }
 
     // Listed under Settings → Operations → Extension Tasks; the host runs it as a cancellable job with progress.
@@ -178,21 +159,21 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
     {
         Job(
             BackfillCoversJobId,
-            "Build missing AI face covers",
+            "Build missing face covers",
             RunCoverBackfillAsync,
             "Builds a cover for every face without one from its stored best sample, without re-running AI. A video frame stored before AI Faces recorded frame times is skipped until an AI run of that face records one.",
             supportsParameters: false,
             showInTaskList: true);
         Job(
             ConsolidateLinkedFacesJobId,
-            "Merge faces linked to the same performer",
+            "Combine look-alike faces of performers split into many faces",
             RunLinkedFaceConsolidationAsync,
-            "Merges the faces linked to each performer wherever they show the same look, so a performer the AI split into many faces keeps a handful. Faces linked to different performers are never merged, and faces you separated stay separate.",
+            "For each performer, merges the faces linked to them that show the same look, so a performer the AI split into many faces keeps a handful; a few faces per performer is normal. Faces that look different stay separate and are listed for review. Faces linked to different performers are never merged, and faces you separated stay separate. Linking faces never runs this on its own.",
             supportsParameters: false,
             showInTaskList: true);
         Job(
             RebuildFaceSnapshotsJobId,
-            "Rebuild face snapshots for variety",
+            "Re-pick face snapshots (once, after upgrading)",
             RunFaceSnapshotRebuildAsync,
             "Chooses each face's reference snapshots again from every appearance Cove stored for it, keeping the ones that between them recognise the most of its looks rather than the sharpest close-ups. Faces then match more of their own appearances in new videos and split less. Nothing is re-scanned.",
             supportsParameters: false,

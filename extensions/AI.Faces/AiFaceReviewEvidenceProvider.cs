@@ -10,7 +10,7 @@ namespace AI.Faces;
 internal sealed class AiFaceReviewEvidenceProvider(IServiceScopeFactory scopes) : IFaceReviewEvidenceProvider
 {
     public async Task<IReadOnlyDictionary<int, FaceReviewSupport>> CompareAsync(
-        int performerId, int reviewerId, IReadOnlyCollection<int> candidateIds, bool limitedOnly, CancellationToken cancellationToken)
+        int performerId, int reviewerId, IReadOnlyCollection<int> candidateIds, CancellationToken cancellationToken)
     {
         await using var scope = scopes.CreateAsyncScope();
         var services = scope.ServiceProvider;
@@ -18,12 +18,12 @@ internal sealed class AiFaceReviewEvidenceProvider(IServiceScopeFactory scopes) 
         var doubtful = await services.GetRequiredService<AiFaceDoubtfulLinkStore>().LoadAsync(performerId, cancellationToken);
         var splits = await services.GetRequiredService<AiFaceIdentityExclusionStore>().LoadAsync(cancellationToken);
         return await CompareAsync(services.GetRequiredService<DbContext>(), performerId, reviewerId, candidateIds,
-            settings.AnchorMinimumEmbeddingNorm, doubtful, splits, cancellationToken, limitedOnly);
+            settings.AnchorMinimumEmbeddingNorm, doubtful, splits, cancellationToken, limitedOnly: null);
     }
 
     internal static async Task<Dictionary<int, FaceReviewSupport>> CompareAsync(
         DbContext db, int performerId, int reviewerId, IReadOnlyCollection<int> candidateIds, double minimumNorm,
-        IReadOnlySet<string> doubtful, AiFaceIdentityExclusions splits, CancellationToken ct, bool limitedOnly = false)
+        IReadOnlySet<string> doubtful, AiFaceIdentityExclusions splits, CancellationToken ct, bool? limitedOnly = false)
     {
         var visible = db.Set<Face>().AsNoTracking().Where(f => !f.Ignored && f.MergedIntoFaceId == null);
         var decisions = db.Set<FaceSuggestionDecision>().Where(d => d.UserId == reviewerId);
@@ -117,7 +117,9 @@ internal sealed class AiFaceReviewEvidenceProvider(IServiceScopeFactory scopes) 
         }
 
         // Use bounded reads even when EF buffers query results for retries. No rival is an
-        // anchor, and the strongest competitor can disqualify even a very close resemblance.
+        // anchor, and the strongest competitor can disqualify even a very close resemblance. This reads every
+        // other linked performer's vectors, so it runs once for every candidate, and each candidate's check is
+        // its own (Consider touches only that comparison), so a page is compared across cores.
         var otherIds = visible.Where(f => f.PerformerId != null && f.PerformerId != performerId
             && db.Set<Performer>().Any(p => p.Id == f.PerformerId)).Select(f => f.Id);
         // Rival metadata includes media paths and track details we never use. Filter the
@@ -130,15 +132,21 @@ internal sealed class AiFaceReviewEvidenceProvider(IServiceScopeFactory scopes) 
         {
             var page = await rivals.Where(e => e.Id > lastId)
                 .OrderBy(e => e.Id).Take(pageSize).Select(e => new { e.Id, e.Vector }).ToListAsync(ct);
-            foreach (var e in page)
+            var pageRivals = page.Select(e => Normalize(e.Vector, "")).OfType<ReviewSample>().ToArray();
+            var lost = new System.Collections.Concurrent.ConcurrentBag<int>();
+            Parallel.ForEach(pending, new ParallelOptions { CancellationToken = ct }, pair =>
             {
-                ct.ThrowIfCancellationRequested();
-                if (Normalize(e.Vector, "") is not { } rival)
-                    continue;
-                foreach (var (id, match) in pending)
-                    if (!match.Consider(rival))
-                        pending.Remove(id);
-            }
+                foreach (var rival in pageRivals)
+                {
+                    if (!pair.Value.Consider(rival))
+                    {
+                        lost.Add(pair.Key);
+                        return;
+                    }
+                }
+            });
+            foreach (var id in lost)
+                pending.Remove(id);
             if (page.Count < pageSize)
                 break;
             lastId = page[^1].Id;

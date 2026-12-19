@@ -226,6 +226,82 @@ public sealed class AiFaceSuggesterTests
     }
 
     [Fact]
+    public async Task SuggestAsync_ShowsTheReferencePhotoForALocalPerformerWithoutAnImage()
+    {
+        var referenceRoot = Path.Combine(Path.GetTempPath(), $"ai-face-suggester-photo-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(referenceRoot);
+        await using var provider = CreateProvider(referenceRoot);
+
+        try
+        {
+            await using (var scope = provider.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+                // The performer has no image but carries the site id of a reference-pack identity.
+                db.Performers.Add(new Performer
+                {
+                    Id = 11, Name = "Local Name",
+                    RemoteIds = [new PerformerRemoteId { Endpoint = "https://stashdb.org/graphql", RemoteId = "stashdb-performer-1" }],
+                });
+                db.Videos.Add(new Video { Id = 3077, Title = "Video 3077" });
+                db.Set<VideoPerformer>().Add(new VideoPerformer { VideoId = 3077, PerformerId = 11 });
+                db.Faces.Add(new Face { Id = 1, Label = "Target Face", PrimarySourceKey = "face-0001" });
+                db.Embeddings.Add(CreateFaceEmbedding(1, [1f, 0f]));
+                db.Detections.Add(CreateFaceDetection(1, DetectionHostType.Video, 3077, 0.97f, observedAtSec: 5.0));
+                SeedSnapshotsFromEmbeddings(db);
+                await db.SaveChangesAsync();
+
+                var packStore = scope.ServiceProvider.GetRequiredService<AiFaceReferencePackStore>();
+                // The reference identity looks nothing like the face, so only the site id ties it to the performer.
+                var archivePath = CreateReferenceArchive(
+                    referenceRoot,
+                    new
+                    {
+                        version = 1,
+                        embedder = "nsfw_ai_server:image_pipeline_dynamic_v4",
+                        embedding_dim = 2,
+                        pack_id = "stashdb-pack",
+                        source_endpoint = "https://stashdb.org/graphql",
+                        performer_count = 1,
+                        created_at = "2026-03-24T02:43:03Z",
+                    },
+                    [
+                        new
+                        {
+                            stashdb_id = "stashdb-performer-1",
+                            name = "Reference Name",
+                            aliases = Array.Empty<string>(),
+                            disambiguation = (string?)null,
+                            sample_count = 3,
+                            quality_score = 22.0,
+                            image_url = "https://stashdb.org/images/reference.jpg",
+                        },
+                    ],
+                    [0f, 1f],
+                    1,
+                    2);
+                await using var stream = File.OpenRead(archivePath);
+                var stagedPath = await packStore.StageUploadAsync(stream, Path.GetFileName(archivePath));
+                await packStore.ImportStagedAsync(stagedPath, Path.GetFileName(archivePath), null, CancellationToken.None);
+            }
+
+            await using (var scope = provider.CreateAsyncScope())
+            {
+                var suggester = scope.ServiceProvider.GetRequiredService<IFaceSuggester>();
+                var suggestion = (await suggester.SuggestForAsync(1, 5)).Single(s => s.PerformerId == 11);
+
+                Assert.Equal("https://stashdb.org/images/reference.jpg", suggestion.CoverImageUrl);
+                Assert.False(suggestion.LocalPerformerHasImage);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(referenceRoot))
+                Directory.Delete(referenceRoot, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task SuggestAsync_PrefersExclusiveVideoPerformerWhenFaceHostsAllPointToSamePerformer()
     {
         await using var provider = CreateProvider();

@@ -91,7 +91,9 @@ internal sealed partial class AiFaceSuggester(
         var rawByFace = await FindLocalMatchesAsync(eligibleFaces, cancellationToken);
 
         var searchMs = timer.ElapsedMilliseconds;
-        var candidates = await LoadCandidatesAsync(rawByFace.Values.SelectMany(static rows => rows), cancellationToken);
+        // Metadata-server ids of the performers the suggestions name, for performers without an image of their own.
+        var remoteIdsByPerformerId = new Dictionary<int, PerformerRemoteId[]>();
+        var candidates = await LoadCandidatesAsync(rawByFace.Values.SelectMany(static rows => rows), cancellationToken, remoteIdsByPerformerId);
         var suggestionsByFaceId = new Dictionary<int, IReadOnlyList<FaceSuggestionDto>>();
         foreach (var (faceId, rawMatches) in rawByFace)
         {
@@ -101,7 +103,8 @@ internal sealed partial class AiFaceSuggester(
         }
 
         var rankingMs = timer.ElapsedMilliseconds;
-        var results = await ApplyHostEvidenceBoostForBatchAsync(eligibleFaceIds, suggestionsByFaceId, maxResults, cancellationToken);
+        var results = await ApplyHostEvidenceBoostForBatchAsync(eligibleFaceIds, suggestionsByFaceId, maxResults, cancellationToken, remoteIdsByPerformerId);
+        results = await FillMissingPerformerImagesAsync(results, remoteIdsByPerformerId, cancellationToken);
         logger?.LogDebug("Face suggestions for {Count} faces. Sources {Sources}ms, references {References}ms, local search {Search}ms, ranking {Ranking}ms, host evidence {Evidence}ms",
             eligibleFaceIds.Length, sourcesMs, referencesMs - sourcesMs, searchMs - referencesMs, rankingMs - searchMs, timer.ElapsedMilliseconds - rankingMs);
         return results;
@@ -111,7 +114,8 @@ internal sealed partial class AiFaceSuggester(
         IReadOnlyCollection<int> faceIds,
         IReadOnlyDictionary<int, IReadOnlyList<FaceSuggestionDto>> suggestionsByFaceId,
         int maxResults,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Dictionary<int, PerformerRemoteId[]>? remoteIdsByPerformerId = null)
     {
         var distinctFaceIds = faceIds.Where(static id => id > 0).Distinct().ToArray();
         if (distinctFaceIds.Length == 0)
@@ -170,6 +174,15 @@ internal sealed partial class AiFaceSuggester(
         var imagePerformers = allImageIds.Length > 0
             ? await imageRepository.GetImagePerformersAsync(allImageIds, cancellationToken)
             : [];
+
+        if (remoteIdsByPerformerId is not null)
+        {
+            foreach (var performer in videoPerformers.Select(static vp => vp.Performer).Concat(imagePerformers.Select(static ip => ip.Performer)))
+            {
+                if (performer is not null && string.IsNullOrWhiteSpace(performer.ImageBlobId) && performer.RemoteIds.Count > 0)
+                    remoteIdsByPerformerId.TryAdd(performer.Id, [.. performer.RemoteIds]);
+            }
+        }
 
         var videoPerformerEvidenceByHostId = videoPerformers
             .Where(static vp => vp.Performer != null)
@@ -410,7 +423,7 @@ internal sealed partial class AiFaceSuggester(
             .ToDictionary(static entry => entry.Key, entry => Survivor(faceIdByKey[entry.Value]));
     }
 
-    private async Task<Dictionary<int, CandidateFaceMatch>> LoadCandidatesAsync(IEnumerable<RawFaceMatch> rawMatches, CancellationToken cancellationToken)
+    private async Task<Dictionary<int, CandidateFaceMatch>> LoadCandidatesAsync(IEnumerable<RawFaceMatch> rawMatches, CancellationToken cancellationToken, Dictionary<int, PerformerRemoteId[]>? remoteIdsByPerformerId = null)
     {
         var candidateFaceIds = rawMatches.Select(static m => m.FaceId).Distinct().ToArray();
         if (candidateFaceIds.Length == 0) return [];
@@ -432,6 +445,15 @@ internal sealed partial class AiFaceSuggester(
             .GroupBy(d => d.RefId!.Value)
             .Select(g => g.OrderByDescending(d => d.Score).ThenByDescending(d => d.UpdatedAt).ThenBy(d => d.Id).First())
             .ToDictionaryAsync(d => (int)d.RefId!.Value, cancellationToken);
+
+        if (remoteIdsByPerformerId is not null)
+        {
+            foreach (var performer in candidateFaces.Select(static c => c.Performer))
+            {
+                if (performer is not null && string.IsNullOrWhiteSpace(performer.ImageBlobId) && performer.RemoteIds.Count > 0)
+                    remoteIdsByPerformerId.TryAdd(performer.Id, [.. performer.RemoteIds]);
+            }
+        }
 
         return candidateFaces.ToDictionary(static c => c.Id, candidate => new CandidateFaceMatch(
             candidate.Id, candidate.PerformerId!.Value,
@@ -604,10 +626,62 @@ internal sealed partial class AiFaceSuggester(
             .Take(maxResults).ToList();
     }
 
+    // A local performer without an image of its own is shown with the reference photo of the same person: the
+    // reference-pack identity whose site id the performer carries. A reference match that resolved to the
+    // performer already carries that photo and its profile link; keep them when a local match outranks it.
+    private async Task<IReadOnlyDictionary<int, IReadOnlyList<FaceSuggestionDto>>> FillMissingPerformerImagesAsync(
+        IReadOnlyDictionary<int, IReadOnlyList<FaceSuggestionDto>> results,
+        IReadOnlyDictionary<int, PerformerRemoteId[]> remoteIdsByPerformerId,
+        CancellationToken cancellationToken)
+    {
+        var missing = results.Values.SelectMany(static list => list)
+            .Where(s => s.CoverImageUrl is null && ResolveLocalPerformerId(s) is int id && remoteIdsByPerformerId.ContainsKey(id))
+            .Select(static s => ResolveLocalPerformerId(s)!.Value)
+            .ToHashSet();
+        if (missing.Count == 0)
+            return results;
+
+        var packs = await referencePackStore.GetActivePacksAsync(cancellationToken);
+        var photos = new Dictionary<int, (string ImageUrl, string? ProfileUrl)>();
+        foreach (var performerId in missing)
+        {
+            foreach (var remote in remoteIdsByPerformerId[performerId])
+            {
+                var pack = packs.FirstOrDefault(p => string.Equals(p.Manifest.SourceEndpoint, remote.Endpoint, StringComparison.OrdinalIgnoreCase)
+                    && p.FindIdentity(remote.RemoteId)?.ImageUrl is not null);
+                if (pack?.FindIdentity(remote.RemoteId) is { ImageUrl: { } imageUrl } identity)
+                {
+                    photos[performerId] = (imageUrl, BuildReferenceProfileUrl(pack.Manifest.SourceEndpoint, identity.ExternalId));
+                    break;
+                }
+            }
+        }
+        if (photos.Count == 0)
+            return results;
+
+        return results.ToDictionary(
+            static pair => pair.Key,
+            pair => (IReadOnlyList<FaceSuggestionDto>)pair.Value.Select(s =>
+                s.CoverImageUrl is null && ResolveLocalPerformerId(s) is int id && photos.TryGetValue(id, out var photo)
+                    ? s with { CoverImageUrl = photo.ImageUrl, ExternalUrl = s.ExternalUrl ?? photo.ProfileUrl }
+                    : s).ToList());
+    }
+
     private static List<FaceSuggestionDto> MergeAndRankSuggestions(IEnumerable<FaceSuggestionDto> local, IEnumerable<FaceSuggestionDto> reference)
         => local.Concat(reference)
             .GroupBy(GetSuggestionKey, StringComparer.OrdinalIgnoreCase)
-            .Select(static g => g.OrderByDescending(static s => s.Confidence).ThenByDescending(static s => s.Evidence.Count).ThenBy(static s => s.PerformerName).First())
+            .Select(static g =>
+            {
+                var best = g.OrderByDescending(static s => s.Confidence).ThenByDescending(static s => s.Evidence.Count).ThenBy(static s => s.PerformerName).First();
+                // A local match can outrank the reference match of the same performer; keep the reference
+                // photo and profile link so a performer without an image still shows one.
+                var reference = g.FirstOrDefault(static s => s.ExternalUrl is not null);
+                return reference is null || ReferenceEquals(reference, best) ? best : best with
+                {
+                    CoverImageUrl = best.CoverImageUrl ?? reference.CoverImageUrl,
+                    ExternalUrl = best.ExternalUrl ?? reference.ExternalUrl,
+                };
+            })
             .OrderByDescending(static s => s.Confidence).ThenByDescending(static s => s.Evidence.Count).ThenBy(static s => s.PerformerName)
             .ToList();
 

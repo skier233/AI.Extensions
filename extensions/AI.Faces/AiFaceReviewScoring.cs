@@ -12,7 +12,7 @@ internal sealed record ReviewSample(string Asset, float[] Unit);
 /// </summary>
 internal static class AiFaceReviewScoring
 {
-    internal sealed class Comparison(IReadOnlyList<ReviewSample> observations, float weakest, int minimumSupport, bool shared)
+    internal sealed class Comparison(IReadOnlyList<ReviewSample> observations, float weakest, int minimumSupport, bool shared, bool strong)
     {
         private float? _rival;
 
@@ -28,13 +28,14 @@ internal static class AiFaceReviewScoring
             return true;
         }
 
-        public FaceReviewSupport? Result => _rival is { } rival ? new(weakest, rival, minimumSupport, shared) : null;
+        public FaceReviewSupport? Result => _rival is { } rival ? new(weakest, rival, minimumSupport, shared, strong) : null;
     }
 
+    /// <param name="limitedOnly">True for weaker matches only, false for strong matches only, null for both.</param>
     internal static Comparison? Screen(
-        IReadOnlyList<ReviewSample> observations, IReadOnlyList<ReviewSample> target, bool shared, CancellationToken ct, bool limitedOnly = false)
+        IReadOnlyList<ReviewSample> observations, IReadOnlyList<ReviewSample> target, bool shared, CancellationToken ct, bool? limitedOnly = false)
     {
-        if (observations.Count == 0 || target.Count < (limitedOnly ? 1 : 3))
+        if (observations.Count == 0 || target.Count < (limitedOnly == false ? 3 : 1))
             return null;
 
         var ownAssets = observations.Select(sample => sample.Asset).ToHashSet(StringComparer.Ordinal);
@@ -71,7 +72,7 @@ internal static class AiFaceReviewScoring
         if (limitedOnly == strong)
             return null;
 
-        return new Comparison(observations, weakest, minimumSupport, shared);
+        return new Comparison(observations, weakest, minimumSupport, shared, strong);
     }
 
     // All stored face.v1 vectors are normalized once before the comparisons.

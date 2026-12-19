@@ -94,7 +94,7 @@ public sealed class AiFaceReviewEvidenceTests
         await db.SaveChangesAsync();
 
         async Task<Dictionary<int, Cove.Core.Interfaces.FaceReviewSupport>> Compare(
-            string? doubtful = null, AiFaceIdentityExclusions? exclusions = null, bool limitedOnly = false)
+            string? doubtful = null, AiFaceIdentityExclusions? exclusions = null, bool? limitedOnly = false)
             => await AiFaceReviewEvidenceProvider.CompareAsync(db, target.Id, 1, [candidate.Id], 16,
                 doubtful is null ? new HashSet<string>() : new HashSet<string> { doubtful },
                 exclusions ?? AiFaceIdentityExclusions.Empty, default, limitedOnly);
@@ -103,6 +103,8 @@ public sealed class AiFaceReviewEvidenceTests
         db.Add(new FaceSuggestionDecision { FaceId = confirmed.Id, PerformerId = target.Id, UserId = 1, Decision = "accept" });
         await db.SaveChangesAsync();
         Assert.False((await Compare())[candidate.Id].SharesMedia);
+        // Both groups at once (what the host asks for) mark the same match strong.
+        Assert.True((await Compare(limitedOnly: null))[candidate.Id].Strong);
         Assert.Empty(await AiFaceReviewEvidenceProvider.CompareAsync(db, target.Id, 2, [candidate.Id], 16,
             new HashSet<string>(), AiFaceIdentityExclusions.Empty, default));
         // Track keys can repeat when a path is reused. One vector cannot cover both appearances.
@@ -128,6 +130,9 @@ public sealed class AiFaceReviewEvidenceTests
         await db.SaveChangesAsync();
         Assert.Empty(await Compare());
         Assert.Equal(2, (await Compare(limitedOnly: true))[candidate.Id].SupportingAssets);
+        var both = (await Compare(limitedOnly: null))[candidate.Id];
+        Assert.False(both.Strong);
+        Assert.Equal(2, both.SupportingAssets);
         moved.Meta = original;
         var uncovered = new FaceAppearance { FaceId = candidate.Id, HostId = 8, HostType = FaceAppearanceHostType.Image, SourceKey = "ext:ai.faces" };
         db.Add(uncovered);

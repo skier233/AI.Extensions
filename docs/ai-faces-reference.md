@@ -9,7 +9,7 @@ For the review lists, access rules, save checks and manual undo procedure, see [
 | How does a detection become a face? | [Normal analysis](#1-normal-analysis) |
 | What does the confidence score mean? | [Suggestions](#2-suggestions) |
 | Why does a candidate fail the evidence check? | [Evidence for Review Faces](#3-evidence-for-review-faces) |
-| What starts a merge after a link? | [Automatic merge checks](#4-automatic-merge-checks) |
+| How are a performer's faces combined? | [Combining a performer's faces](#4-combining-a-performers-faces) |
 | Which task can correct a problem? | [Maintenance and correction](#5-maintenance-and-correction) |
 | How can I restore a missing track vector? | [Repair missing face evidence](#6-repair-missing-face-evidence) |
 
@@ -207,11 +207,9 @@ A candidate that passes the general checks but misses either strong limit qualif
 
 These examples assume complete evidence and valid links. No example automatically links the face.
 
-## 4. Automatic merge checks
+## 4. Combining a performer's faces
 
-After a link, Cove publishes `performer.faces-linked`. The [queue](../extensions/AI.Faces/AiFaceLinkedPerformerMergeQueue.cs) stores the performer ID in `pending-linked-performer-checks`. A new event for that performer starts the 30-second delay again. Review can continue during this delay. The queue acknowledges a saved batch only after it has stored the pending performer. Repeated deliveries share the same waiting check.
-
-The job **AI Faces: Merge newly linked faces** (`ai-faces-merge-linked`) processes performers whose delay has expired. It reads the current links. The queue retains up to 256 recent results. The status check uses results less than 5 minutes old.
+Linking faces never merges them. A few faces per performer is normal: each keeps snapshots of a different look and recognises it best. When the AI split one performer into many faces, run **Combine look-alike faces of performers split into many faces** (`consolidate-linked-faces`) from **Settings → Operations → Extension Tasks**. It runs once, over every performer, and nothing starts it automatically.
 
 ### Check the links first
 
@@ -245,11 +243,9 @@ Different performer links and recorded exclusions prevent a merge. Conflicting r
 
 A promoted identity has priority over a provisional identity. A reference usually has priority when the links do not identify the same performer. The next criteria are the observation count and then the quality score.
 
-### Restart or cancel a check
+### Cancel a run
 
-After an extension or API restart, the queue restores the IDs of performers that still need a check. Each restored ID gets a new 30-second delay. The queue removes an ID from storage before the merge starts. It does not automatically repeat an interrupted or cancelled merge.
-
-If the queue cannot remove a request from storage before a check, it stops. Check the job log and the current links. If necessary, start **Merge faces linked to the same performer** after you correct the cause.
+A cancelled run keeps the merges it finished. Start the task again to continue; performers whose faces are already combined have nothing left to merge.
 
 ## 5. Maintenance and correction
 
@@ -257,9 +253,9 @@ Open **Settings → Operations → Extension Tasks** for the three manual tasks 
 
 | Task and ID | When to use it | Effect |
 | --- | --- | --- |
-| **Build missing AI face covers** (`backfill-face-covers`) | A face has no cover. | Build covers from stored samples. A video sample without a frame time can remain without a cover. |
-| **Rebuild face snapshots for variety** (`rebuild-face-snapshots`) | Existing snapshots represent too few appearances of the person. | Select snapshots again in groups of 200 faces. This task cannot recover a missing track vector. |
-| **Merge faces linked to the same performer** (`consolidate-linked-faces`) | Older links have duplicate faces, or a previous check stopped. | Check performers with multiple face keys. Start with the largest groups. Apply the same link checks as the automatic job. |
+| **Build missing face covers** (`backfill-face-covers`) | A face has no cover. | Build covers from stored samples. A video sample without a frame time can remain without a cover. |
+| **Re-pick face snapshots (once, after upgrading)** (`rebuild-face-snapshots`) | Faces analysed before this version keep snapshots picked by the old rule, which represent too few appearances of the person. | Select snapshots again in groups of 200 faces. This task cannot recover a missing track vector. |
+| **Combine look-alike faces of performers split into many faces** (`consolidate-linked-faces`) | A performer has many linked faces showing the same look. | Merge each performer's faces that show the same look, largest groups first. Faces that look different stay separate and are listed under **Held apart**. |
 
 The [snapshot task](../extensions/AI.Faces/AiFaceAnchorRebuildService.cs) uses existing identities. It adds compatible stored vectors with a norm of at least 16 by default to the candidate set. It also keeps the existing snapshots as candidates.
 
