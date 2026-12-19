@@ -113,7 +113,7 @@
       ]
     }
   ],
-  "minCoveVersion": "1.7.0",
+  "minCoveVersion": "1.9.0",
   "entryDll": "AI.Faces.dll",
   "sharedAssemblies": [
     "AI.Extensions.Abstractions"

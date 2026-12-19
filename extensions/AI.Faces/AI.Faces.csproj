@@ -2,6 +2,9 @@
   <PropertyGroup>
     <AssemblyName>AI.Faces</AssemblyName>
     <RootNamespace>AI.Faces</RootNamespace>
+    <!-- Needs Cove's 1.9.0 face contracts: see AiFacesCoveVersion in ..\..\Directory.Build.props. -->
+    <CoveSdkVersion>$(AiFacesCoveVersion)</CoveSdkVersion>
+    <CoveCoreVersion>$(AiFacesCoveVersion)</CoveCoreVersion>
   </PropertyGroup>
 
   <ItemGroup>

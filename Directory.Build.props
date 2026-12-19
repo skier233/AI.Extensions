@@ -14,6 +14,13 @@
       as -p:RestoreAdditionalProjectSources=<folder>.
     -->
     <AiShotsCoveVersion Condition="'$(AiShotsCoveVersion)' == ''">1.6.0</AiShotsCoveVersion>
+    <!--
+      AI Faces compiles against the face review and link contracts (IFaceReviewEvidenceProvider,
+      IFaceLinkImpactProvider, IHeldFaceReview, IFaceMergeUndoer, ...) that Cove first ships in 1.9.0, so it and
+      the tests that reference it build against that version. extensions/AI.Faces/extension.json and the AI Full
+      bundle's minCoveVersion match. A sibling Cove checkout still takes precedence (UseLocalCoveSource).
+    -->
+    <AiFacesCoveVersion Condition="'$(AiFacesCoveVersion)' == ''">1.9.0</AiFacesCoveVersion>
     <UseLocalCoveSource Condition="'$(UseLocalCoveSource)' == '' and Exists('$(MSBuildThisFileDirectory)..\cove\src\Cove.Sdk\Cove.Sdk.csproj')">true</UseLocalCoveSource>
     <UseLocalCoveSource Condition="'$(UseLocalCoveSource)' == ''">false</UseLocalCoveSource>
     <UseLocalCoveCore Condition="'$(UseLocalCoveCore)' == '' and Exists('$(MSBuildThisFileDirectory)..\cove\src\Cove.Core\Cove.Core.csproj')">true</UseLocalCoveCore>

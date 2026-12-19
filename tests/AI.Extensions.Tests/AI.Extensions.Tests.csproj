@@ -44,6 +44,7 @@
   </ItemGroup>
 
   <ItemGroup Condition="'$(UseLocalCoveCore)' != 'true'">
-    <PackageReference Include="Cove.Core" Version="$(CoveCoreVersion)" />
+    <!-- AI Faces needs Cove 1.9.0 (AiFacesCoveVersion in ..\..\Directory.Build.props), so the tests do too. -->
+    <PackageReference Include="Cove.Core" Version="$(AiFacesCoveVersion)" />
   </ItemGroup>
 </Project>
