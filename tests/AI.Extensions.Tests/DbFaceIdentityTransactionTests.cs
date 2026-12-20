@@ -13,6 +13,21 @@ namespace AI.Extensions.Tests;
 public sealed class DbFaceIdentityTransactionTests
 {
     [Fact]
+    public async Task BeginAsync_ReservesKeysOfMergedFacesAfterTheIdentityIsGone()
+    {
+        await using var provider = CreateProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        var main = new Cove.Core.Entities.Face { PrimarySourceKey = "face-0001" };
+        db.Faces.Add(new Cove.Core.Entities.Face { PrimarySourceKey = "face-0002", MergedIntoFace = main });
+        db.Set<ExtAiFacesIdentityEntity>().Add(DbFaceIdentityStore.NewEntity(CreateIdentity("face-0001", [1f, 0f]), DateTime.UtcNow));
+        await db.SaveChangesAsync();
+
+        await using var transaction = await provider.GetRequiredService<IFaceIdentityStore>().BeginFullAsync();
+        Assert.Equal(3, transaction.Snapshot.NextIdentityOrdinal);
+    }
+
+    [Fact]
     public async Task CommitAsync_RewritesOnlyIdentitiesThatChanged()
     {
         var services = new ServiceCollection();

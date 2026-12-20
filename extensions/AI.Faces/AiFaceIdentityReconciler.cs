@@ -3,7 +3,6 @@ namespace AI.Faces;
 internal sealed class AiFaceIdentityReconciler
 {
     private const double DuplicateAnchorSimilarity = 0.975;
-    private const int MaxAnchorsPerIdentity = 12;
     private const int MaxAssetIdsPerIdentity = 32;
 
     // applyReferenceMatches re-scores every (still-unreferenced) identity's anchors against every
@@ -20,6 +19,13 @@ internal sealed class AiFaceIdentityReconciler
         AiFaceReconciliationContext? context = null)
     {
         var resolvedContext = context ?? AiFaceReconciliationContext.Unscoped;
+        if (snapshot.SeenTogether.Count > 0)
+        {
+            // Faces seen in the same frame of any earlier file are two people. That evidence is stored with
+            // the identities, so it holds on every later run, not only while that file is being processed.
+            resolvedContext = resolvedContext with { Exclusions = resolvedContext.Exclusions.With(snapshot.SeenTogether) };
+        }
+
         var referencePromotions = applyReferenceMatches ? ApplyReferenceMatches(snapshot, referencePack, settings) : 0;
         var mergedFaceKeyMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var merges = MergeSimilarIdentities(snapshot, settings, resolvedContext, mergedFaceKeyMap);
@@ -174,10 +180,12 @@ internal sealed class AiFaceIdentityReconciler
                     continue;
                 }
 
-                var target = ChooseMergeTarget(source, best!);
+                var target = ChooseMergeTarget(source, best!, context);
                 var duplicate = ReferenceEquals(target, source) ? best! : source;
                 MergeInto(target, duplicate);
+                var targetGainedLink = context.LinkedPerformers?.Fold(duplicate.FaceKey, target.FaceKey) ?? false;
                 snapshot.Identities.Remove(duplicate);
+                snapshot.FoldSeenTogether(duplicate.FaceKey, target.FaceKey);
                 mergedFaceKeyMap[duplicate.FaceKey] = target.FaceKey;
                 foreach (var key in mergedFaceKeyMap.Keys.ToArray())
                 {
@@ -185,6 +193,13 @@ internal sealed class AiFaceIdentityReconciler
                     {
                         mergedFaceKeyMap[key] = target.FaceKey;
                     }
+                }
+
+                // The next comparison must see exclusions inherited from the duplicate, even within
+                // this pass. Keep the caller's original pairs for persistence after the commit.
+                if (!context.Exclusions.IsEmpty)
+                {
+                    context = context with { Exclusions = context.Exclusions.Remap(mergedFaceKeyMap) };
                 }
 
                 // The merge changed the target and removed the duplicate; nothing else moved. Unsettle
@@ -198,7 +213,11 @@ internal sealed class AiFaceIdentityReconciler
                 var targetVectors = vectors.Get(target);
                 foreach (var (identity, verdict) in settled.ToArray())
                 {
-                    if (verdict.Contenders.Contains(target)
+                    // A target that took over a link now merges with that performer's other faces at the
+                    // linked floor, which a verdict settled before the merge never considered. (Faces the
+                    // link newly vetoes only lose a candidate, and lose it through Contenders below.)
+                    if ((targetGainedLink && context.LinksSamePerformer(identity, target))
+                        || verdict.Contenders.Contains(target)
                         || verdict.Contenders.Contains(duplicate)
                         || (CanConsiderMerge(identity, target, context)
                             && ScoreAnchors(vectors.Get(identity), targetVectors) is > 0.0 and var score
@@ -251,17 +270,29 @@ internal sealed class AiFaceIdentityReconciler
     // similarity floors — promoted+promoted pairs without a shared asset are considered too, since the
     // same performer split across disjoint videos is exactly that shape, but ResolveMergeThreshold holds
     // them to the stricter promoted floor.
+    //
+    // A third veto applies when the caller knows the Cove performer links: faces the user linked to two
+    // different performers are two people however alike they look.
     private static bool CanConsiderMerge(StoredFaceIdentity left, StoredFaceIdentity right, AiFaceReconciliationContext context)
-        => !HasConflictingReference(left, right) && !context.Excludes(left, right);
+        // A user's link of both faces to one performer outranks the AI's reference matches: a face matched
+        // to someone's reference while it was mostly them keeps that match after the user moves them off it.
+        => (!HasConflictingReference(left, right) || context.LinksSamePerformer(left, right))
+           && !context.Excludes(left, right)
+           && !context.LinksDifferentPerformers(left, right);
 
-    private static StoredFaceIdentity ChooseMergeTarget(StoredFaceIdentity left, StoredFaceIdentity right)
+    internal static StoredFaceIdentity ChooseMergeTarget(StoredFaceIdentity left, StoredFaceIdentity right, AiFaceReconciliationContext context)
     {
         if (IsPromoted(left) != IsPromoted(right))
         {
             return IsPromoted(left) ? left : right;
         }
 
-        if (!string.IsNullOrWhiteSpace(left.ReferenceExternalId) != !string.IsNullOrWhiteSpace(right.ReferenceExternalId))
+        // A reference match normally marks the face to keep. Between two faces the user linked to the same
+        // performer the link already says who both are, so the larger face stays the main one and keeps its
+        // own reference: otherwise a small fragment with a reference match would absorb the main face and
+        // hand its reference to everything the performer has.
+        if (!context.LinksSamePerformer(left, right)
+            && !string.IsNullOrWhiteSpace(left.ReferenceExternalId) != !string.IsNullOrWhiteSpace(right.ReferenceExternalId))
         {
             return !string.IsNullOrWhiteSpace(left.ReferenceExternalId) ? left : right;
         }
@@ -322,16 +353,13 @@ internal sealed class AiFaceIdentityReconciler
                 ModelKey = anchor.ModelKey,
                 QualityScore = anchor.QualityScore,
                 Vector = anchor.Vector.ToList(),
+                AssetId = anchor.AssetId,
             });
         }
 
-        if (target.Anchors.Count > MaxAnchorsPerIdentity)
-        {
-            target.Anchors = target.Anchors
-                .OrderByDescending(static anchor => anchor.QualityScore)
-                .Take(MaxAnchorsPerIdentity)
-                .ToList();
-        }
+        // Keep the anchors that between them resemble the most of the pooled ones, not the sharpest: the
+        // duplicate often brings the only anchor of a look the target has not seen.
+        target.Anchors = AiFaceAnchorSelector.SelectForIdentity(target.Anchors);
     }
 
     private static bool ShouldUseDuplicateCover(StoredFaceIdentity target, StoredFaceIdentity duplicate)
@@ -358,6 +386,18 @@ internal sealed class AiFaceIdentityReconciler
            && string.Equals(left.ReferenceExternalId, right.ReferenceExternalId, StringComparison.OrdinalIgnoreCase);
 
     private static double ResolveMergeThreshold(
+        StoredFaceIdentity left,
+        StoredFaceIdentity right,
+        AiFacesSettings settings,
+        AiFaceReconciliationContext context)
+    {
+        var threshold = ResolveSimilarityMergeThreshold(left, right, settings, context);
+        return context.LinksLowerMergeFloor && context.LinksSamePerformer(left, right)
+            ? Math.Min(threshold, settings.LinkedPerformerConsolidationSimilarityThreshold)
+            : threshold;
+    }
+
+    private static double ResolveSimilarityMergeThreshold(
         StoredFaceIdentity left,
         StoredFaceIdentity right,
         AiFacesSettings settings,

@@ -91,6 +91,11 @@
           ]
         },
         {
+          "id": "repair-face-evidence",
+          "title": "Repair missing face evidence in older libraries",
+          "bodyMarkdown": "Open **Settings → Extensions → AI → AI Faces** as an administrator with unrestricted library access. Cove checks for missing comparison data when you open this page. **Repair missing face evidence** appears only if it finds candidates. The check does not send files to the AI server.\n\nTry **Repair one image** or **Repair one video** first. This analyzes a random file on your configured AI server and saves any safe matches. To process the rest, choose the corresponding **Repair all** action and confirm. Follow progress or stop the job in **Jobs**. Completed repairs are kept.\n\nRepair requires the original face models and an exact match to the saved detection. A changed file, a moved face or an uncertain detection can leave a gap. Skipped tracks can appear again. Suggestions may update, but repair never links, unlinks or merges faces. There is no need to run this routinely."
+        },
+        {
           "id": "metadata-servers",
           "imageSrc": "docs/manual/ai-faces-saie-upload.png",
           "imageAlt": "AI Faces settings pairing a SAIE pack with a metadata server",
@@ -108,7 +113,7 @@
       ]
     }
   ],
-  "minCoveVersion": "1.7.0",
+  "minCoveVersion": "1.9.0",
   "entryDll": "AI.Faces.dll",
   "sharedAssemblies": [
     "AI.Extensions.Abstractions"

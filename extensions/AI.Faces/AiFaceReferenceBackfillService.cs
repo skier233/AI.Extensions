@@ -1,6 +1,7 @@
 using Cove.Core.Entities;
 using Cove.Core.Interfaces;
 
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace AI.Faces;
@@ -23,6 +24,8 @@ internal sealed class AiFaceReferenceBackfillService(IServiceScopeFactory scopeF
         ArgumentNullException.ThrowIfNull(referencePack);
 
         await using var scope = _scopeFactory.CreateAsyncScope();
+        var workGate = scope.ServiceProvider.GetService<AiFaceIdentityWorkGate>();
+        using var work = workGate is null ? null : await workGate.EnterMergeAsync(ct);
         var store = scope.ServiceProvider.GetRequiredService<IFaceIdentityStore>();
         var settingsStore = scope.ServiceProvider.GetRequiredService<IAiFacesSettingsStore>();
         var reconciler = scope.ServiceProvider.GetRequiredService<AiFaceIdentityReconciler>();
@@ -41,29 +44,32 @@ internal sealed class AiFaceReferenceBackfillService(IServiceScopeFactory scopeF
         }
 
         var settings = await settingsStore.LoadAsync(ct);
-        var report = reconciler.Reconcile(snapshot, referencePack, settings);
+        var report = reconciler.Reconcile(
+            snapshot,
+            referencePack,
+            settings,
+            applyReferenceMatches: true,
+            await LoadContextAsync(scope.ServiceProvider, faceRepo, ct));
         ApplyReferenceDisplayLabels(snapshot);
         await transaction.CommitAsync(ct);
+        // The persisted rows must follow the committed identities even if the import is cancelled.
+        ct = CancellationToken.None;
 
-        var relinkedTargetFaceIds = new List<int>();
-        var (mergedPersistedFaces, relabeledPersistedFaces) = await ApplyPersistedFaceUpdatesAsync(
-            faceRepo, embeddingRepo, detectionRepo, segmentRepo, snapshot, report.MergedFaceKeyMap, relinkedTargetFaceIds, ct);
-
-        // A merge that transferred a performer onto the target face must propagate that performer to the
-        // target's hosts (videos/images) — including the merged-in face's former hosts, now re-pointed
-        // to the target — otherwise the auto-linked performer never reaches those entities.
-        if (relinkedTargetFaceIds.Count > 0)
+        // Keep user split decisions pointing at the surviving identities, as the merge task does.
+        var exclusionStore = scope.ServiceProvider.GetService<AiFaceIdentityExclusionStore>();
+        if (exclusionStore is not null && report.MergedFaceKeyMap.Count > 0)
         {
-            var propagation = scope.ServiceProvider.GetService<IFacePerformerPropagationService>();
-            if (propagation is not null)
-            {
-                var affectedHosts = await faceRepo.FindAppearancesAsync(
-                    new FaceAppearanceFilter { FaceIds = relinkedTargetFaceIds.Distinct().ToArray() }, ct);
-                foreach (var hostGroup in affectedHosts.GroupBy(appearance => (appearance.HostType, appearance.HostId)))
-                    await propagation.ReconcileHostAsync(hostGroup.Key.HostType, hostGroup.Key.HostId, ct);
-                await faceRepo.SaveChangesAsync(ct);
-            }
+            await exclusionStore.RemapAsync(report.MergedFaceKeyMap, ct);
         }
+
+        var (mergeResult, relabeledPersistedFaces) = await ApplyPersistedFaceUpdatesAsync(
+            faceRepo, embeddingRepo, detectionRepo, segmentRepo, snapshot, report.MergedFaceKeyMap, scope.ServiceProvider.GetService<DbContext>(), ct);
+        var mergedPersistedFaces = mergeResult.MergedPersistedFaceCount;
+
+        // A merge that involved a linked face changes which face accounts for a performer on the videos and
+        // images the merged face appeared on, and a target that took over a link must tag all of its own.
+        await AiFacePersistedFaceMerger.CompleteAsync(scope.ServiceProvider, mergeResult);
+        await faceRepo.SaveChangesAsync(CancellationToken.None);
 
         return new AiFaceReferenceBackfillResult(
             report.MergedIdentityCount,
@@ -73,14 +79,35 @@ internal sealed class AiFaceReferenceBackfillService(IServiceScopeFactory scopeF
             relabeledPersistedFaces);
     }
 
-    private static async Task<(int MergedPersistedFaces, int RelabeledPersistedFaces)> ApplyPersistedFaceUpdatesAsync(
+    // The whole-graph pass has no asset, so no relaxed same-asset floors, and it honours what users said:
+    // faces they split apart or linked to different performers stay apart. Links only keep people apart
+    // here; lowering the floor for faces of one performer is the merge task's job, which screens out
+    // doubtful links first.
+    private static async Task<AiFaceReconciliationContext> LoadContextAsync(
+        IServiceProvider services,
+        IFaceRepository faceRepo,
+        CancellationToken ct)
+    {
+        var exclusionStore = services.GetService<AiFaceIdentityExclusionStore>();
+        var userExclusions = exclusionStore is null ? AiFaceIdentityExclusions.Empty : await exclusionStore.LoadAsync(ct);
+        var linkedFaces = await faceRepo.FindFacesAsync(
+            new FaceFilter { HasPerformer = true, IsMerged = false }, tracking: false, ct);
+        var links = AiFaceLinkedPerformers.FromLinks(linkedFaces
+            .Where(static face => face.PerformerId.HasValue && !string.IsNullOrWhiteSpace(face.PrimarySourceKey))
+            .Select(static face => new KeyValuePair<string, int>(face.PrimarySourceKey!, face.PerformerId!.Value)));
+        var merged = await faceRepo.FindFacesAsync(new FaceFilter { IsMerged = true }, tracking: false, ct);
+        links.MergedFaceKeys.UnionWith(merged.Select(face => face.PrimarySourceKey).OfType<string>());
+        return new AiFaceReconciliationContext(userExclusions, CurrentAssetId: null, links) { LinksLowerMergeFloor = false };
+    }
+
+    private static async Task<(AiFacePersistedFaceMergeResult MergeResult, int RelabeledPersistedFaces)> ApplyPersistedFaceUpdatesAsync(
         IFaceRepository faceRepo,
         IEmbeddingRepository embeddingRepo,
         IDetectionRepository detectionRepo,
         ISegmentRepository segmentRepo,
         FaceIdentitySnapshot snapshot,
         IReadOnlyDictionary<string, string> mergedFaceKeyMap,
-        ICollection<int> relinkedTargetFaceIds,
+        DbContext? db,
         CancellationToken ct)
     {
         var faceKeys = snapshot.Identities
@@ -93,7 +120,7 @@ internal sealed class AiFaceReferenceBackfillService(IServiceScopeFactory scopeF
 
         if (faceKeys.Length == 0)
         {
-            return (0, 0);
+            return (AiFacePersistedFaceMergeResult.Empty, 0);
         }
 
         var faces = await faceRepo.FindFacesAsync(
@@ -116,14 +143,9 @@ internal sealed class AiFaceReferenceBackfillService(IServiceScopeFactory scopeF
         }
 
         var mergeResult = await AiFacePersistedFaceMerger.ApplyAsync(
-            faceRepo, embeddingRepo, detectionRepo, segmentRepo, FaceSourceKey, mergedFaceKeyMap, ct);
-        foreach (var targetFaceId in mergeResult.RelinkedTargetFaceIds)
-        {
-            relinkedTargetFaceIds.Add(targetFaceId);
-        }
-
+            faceRepo, embeddingRepo, detectionRepo, segmentRepo, FaceSourceKey, mergedFaceKeyMap, ct, db, "Merged by a reference pack import");
         await faceRepo.SaveChangesAsync(ct);
-        return (mergeResult.MergedPersistedFaceCount, relabeledPersistedFaces);
+        return (mergeResult, relabeledPersistedFaces);
     }
 
     private static bool ShouldRefreshFaceLabel(Face face, StoredFaceIdentity identity)

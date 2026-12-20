@@ -25,7 +25,8 @@ internal sealed class DbFaceIdentityTransaction(
     DbContext db,
     SemaphoreSlim gate,
     IReadOnlyList<ExtAiFacesIdentityEntity> baseline,
-    FaceIdentitySnapshot snapshot) : FaceIdentityTransaction
+    FaceIdentitySnapshot snapshot,
+    IReadOnlyCollection<AiFaceIdentityExclusionPair> seenTogetherBaseline) : FaceIdentityTransaction
 {
     private readonly IServiceScope _scope = scope;
     private readonly DbContext _db = db;
@@ -90,6 +91,20 @@ internal sealed class DbFaceIdentityTransaction(
             }
         }
 
+        // Pairs are rows keyed by face key, so a merge that moved a pair onto the survivor deletes the old row
+        // and inserts the new one.
+        var pairs = _db.Set<ExtAiFacesSeenTogetherEntity>();
+        var baselinePairs = seenTogetherBaseline.ToHashSet();
+        foreach (var removed in baselinePairs.Where(pair => !Snapshot.SeenTogether.Contains(pair)))
+        {
+            pairs.Remove(new ExtAiFacesSeenTogetherEntity { LeftFaceKey = removed.LeftFaceKey, RightFaceKey = removed.RightFaceKey });
+        }
+
+        foreach (var added in Snapshot.SeenTogether.Where(pair => !baselinePairs.Contains(pair)))
+        {
+            pairs.Add(new ExtAiFacesSeenTogetherEntity { LeftFaceKey = added.LeftFaceKey, RightFaceKey = added.RightFaceKey });
+        }
+
         await _db.SaveChangesAsync(ct);
         _committed = true;
     }
@@ -105,6 +120,7 @@ internal sealed class DbFaceIdentityTransaction(
         {
             if (!string.Equals(persisted[index].ModelKey, stored[index].ModelKey, StringComparison.Ordinal)
                 || persisted[index].QualityScore != stored[index].QualityScore
+                || !string.Equals(persisted[index].AssetId, stored[index].AssetId, StringComparison.Ordinal)
                 || !persisted[index].Vector.ToArray().AsSpan().SequenceEqual(CollectionsMarshal.AsSpan(stored[index].Vector)))
             {
                 return false;

@@ -14,6 +14,7 @@ using Cove.Sdk;
 
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace AI.Faces;
 
@@ -24,6 +25,11 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
     public const string DeleteReferencePermission = "cove.community.ai.faces.reference.delete";
     public const string ApplyReferencePermission = "cove.community.ai.faces.reference.apply";
     public const string BackfillCoversJobId = "backfill-face-covers";
+    public const string ConsolidateLinkedFacesJobId = "consolidate-linked-faces";
+    public const string RebuildFaceSnapshotsJobId = "rebuild-face-snapshots";
+
+    // Published by Cove after a user links faces to a performer (the event's entity is the performer). Matched by
+    // name, so this builds against Cove releases that never send it; there it simply never arrives.
 
     private IServiceProvider? _services;
 
@@ -51,6 +57,8 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         services.AddSingleton<AiFaceReferenceSuggestionDecisionStore>();
         services.AddSingleton<AiFacePresenceSuppressionStore>();
         services.AddSingleton<AiFaceIdentityExclusionStore>();
+        services.AddSingleton<AiFaceDoubtfulLinkStore>();
+        services.AddSingleton<AiFaceMergeRecordStore>();
         services.AddSingleton<AiFaceNotPresentService>();
         services.AddSingleton<AiFaceSplitService>();
         services.AddSingleton<IFaceLifecycleParticipant, AiFacesDeleteParticipant>();
@@ -58,12 +66,20 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         services.AddSingleton<AiFaceIdentityReconciler>();
         services.AddSingleton<AiFaceReferenceBackfillService>();
         services.AddSingleton<AiFaceCoverBackfillService>();
+        services.AddSingleton<AiFaceIdentityWorkGate>();
+        services.AddSingleton<AiFaceEvidenceRepair>();
+        services.AddHttpClient();
+        services.AddSingleton<AiFaceLinkedPerformerConsolidationService>();
+        services.AddSingleton<IHeldFaceReview>(sp => sp.GetRequiredService<AiFaceLinkedPerformerConsolidationService>());
+        services.AddSingleton<IFaceReviewEvidenceProvider, AiFaceReviewEvidenceProvider>();
+        services.AddSingleton<AiFaceAnchorRebuildService>();
         services.AddSingleton(static services => new AiFacePreparationService(
             services.GetRequiredService<IFaceIdentityStore>(),
             services.GetRequiredService<AiAssetFaceClusterer>(),
             services.GetRequiredService<AiFaceIdentityReconciler>(),
             services.GetRequiredService<AiFaceReferencePackStore>(),
-            services.GetRequiredService<AiFaceIdentityExclusionStore>()));
+            services.GetRequiredService<AiFaceIdentityExclusionStore>(),
+            AiFaceLinkedPerformerLoader.Create(services.GetRequiredService<IServiceScopeFactory>())));
         services.AddSingleton<IAiFaceCoverQueue, AiFaceCoverQueue>();
         services.AddSingleton<AiFacesPersistenceService>();
         services.AddSingleton<IAiCapabilityContributor, AiFacesContributor>();
@@ -75,42 +91,108 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         services.AddSingleton<IFaceSuggestionDecisionHandler, ExtensionFaceSuggestionDecisionHandler>();
         services.AddScoped<AiFaceSuggester>();
         services.AddSingleton<IFaceSuggester, ExtensionFaceSuggester>();
+        services.AddSingleton<IFaceLinkImpactProvider, ExtensionFaceLinkImpactProvider>();
         services.AddSingleton<IFaceOccurrenceEditor, ExtensionFaceOccurrenceEditor>();
+        services.AddSingleton<IFaceMergeUndoer, AiFaceMergeUndoService>();
     }
 
-    public override Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
+    public override async Task InitializeAsync(IServiceProvider services, CancellationToken ct = default)
     {
         _services = services;
+        // Build the snapshot search index off the startup path; until it exists the same queries scan exactly.
+        var anchorIndexLogger = services.GetService<ILoggerFactory>()?.CreateLogger("AI.Faces.AnchorIndex");
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await AiFaceAnchorSearch.EnsureIndexAsync(services.GetRequiredService<IServiceScopeFactory>(), anchorIndexLogger, CancellationToken.None);
+            }
+            catch (Exception exception)
+            {
+                anchorIndexLogger?.LogWarning(exception, "Could not build the face snapshot index; snapshot searches scan the table until it is built");
+            }
+        }, CancellationToken.None);
         PublishContributions<IAiCapabilityContributor>(services);
         // These contracts are consumed by Cove host services (FacesController, AiDataPurgeService),
         // which since the extensions-runtime redesign can only see sibling/extension services through
         // the cross-extension exchange. Without publishing them the host falls back to the empty
         // suggester and no face ever lists a suggestion.
         PublishContributions<IFaceSuggester>(services);
+        PublishContributions<IFaceLinkImpactProvider>(services);
         PublishContributions<IFaceSuggestionDecisionHandler>(services);
         PublishContributions<IFaceLifecycleParticipant>(services);
         // Face occurrence editing (host-tracks / split / not-present) is surfaced by the host's own
         // FacesController at /api/faces/..., so its UI never has to know which extension provides it.
         PublishContributions<IFaceOccurrenceEditor>(services);
+        PublishContributions<IFaceMergeUndoer>(services);
+        PublishContributions<IHeldFaceReview>(services);
+        PublishContributions<IFaceReviewEvidenceProvider>(services);
         services.GetRequiredService<StoreBackedFaceIdentityStateStore>().Attach(Store);
         services.GetRequiredService<StoreBackedAiFacesSettingsStore>().Attach(Store);
         AiFacesSettingsRuntime.Attach(services.GetRequiredService<IAiFacesSettingsStore>());
         services.GetRequiredService<AiFaceReferencePackStore>().Attach(Store);
+        var suggestionScaleLogger = services.GetService<ILoggerFactory>()?.CreateLogger("AI.Faces.SuggestionScale");
+        var suggestionStore = Store;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await AiFaceSuggestionScale.UpgradeAsync(suggestionStore, services.GetRequiredService<IServiceScopeFactory>(), suggestionScaleLogger, CancellationToken.None);
+            }
+            catch (Exception exception)
+            {
+                suggestionScaleLogger?.LogWarning(exception,
+                    "Could not ask Cove to recompute face suggestions after their confidence changed meaning; stored ones keep old numbers until the next start");
+            }
+        }, CancellationToken.None);
         services.GetRequiredService<AiFaceReferenceSuggestionDecisionStore>().Attach(Store);
         services.GetRequiredService<AiFacePresenceSuppressionStore>().Attach(Store);
         services.GetRequiredService<AiFaceIdentityExclusionStore>().Attach(Store);
-        return Task.CompletedTask;
+        services.GetRequiredService<AiFaceDoubtfulLinkStore>().Attach(Store);
+        services.GetRequiredService<AiFaceMergeRecordStore>().Attach(Store);
+        // Linking no longer merges a performer's faces automatically; drop checks an earlier version left waiting.
+        await Store.DeleteAsync("pending-linked-performer-checks", ct);
     }
 
     // Listed under Settings → Operations → Extension Tasks; the host runs it as a cancellable job with progress.
     protected override void DefineJobs()
-        => Job(
+    {
+        Job(
             BackfillCoversJobId,
-            "Build missing AI face covers",
+            "Build missing face covers",
             RunCoverBackfillAsync,
             "Builds a cover for every face without one from its stored best sample, without re-running AI. A video frame stored before AI Faces recorded frame times is skipped until an AI run of that face records one.",
             supportsParameters: false,
             showInTaskList: true);
+        Job(
+            ConsolidateLinkedFacesJobId,
+            "Combine look-alike faces of performers split into many faces",
+            RunLinkedFaceConsolidationAsync,
+            "For each performer, merges the faces linked to them that show the same look, so a performer the AI split into many faces keeps a handful; a few faces per performer is normal. Faces that look different stay separate and are listed for review. Faces linked to different performers are never merged, and faces you separated stay separate. Linking faces never runs this on its own.",
+            supportsParameters: false,
+            showInTaskList: true);
+        Job(
+            RebuildFaceSnapshotsJobId,
+            "Re-pick face snapshots (once, after upgrading)",
+            RunFaceSnapshotRebuildAsync,
+            "Chooses each face's reference snapshots again from every appearance Cove stored for it, keeping the ones that between them recognise the most of its looks rather than the sharpest close-ups. Faces then match more of their own appearances in new videos and split less. Nothing is re-scanned.",
+            supportsParameters: false,
+            showInTaskList: true);
+    }
+
+    private async Task RunLinkedFaceConsolidationAsync(IReadOnlyDictionary<string, string>? parameters, Cove.Plugins.IJobProgress progress, CancellationToken ct)
+    {
+        var services = _services ?? throw new InvalidOperationException("AI Faces is not initialized.");
+        var service = services.GetRequiredService<AiFaceLinkedPerformerConsolidationService>();
+        await AiFacesTaskContext.RunWithoutCallerAsync(() => service.ConsolidateAsync(progress, ct));
+    }
+
+    private async Task RunFaceSnapshotRebuildAsync(IReadOnlyDictionary<string, string>? parameters, Cove.Plugins.IJobProgress progress, CancellationToken ct)
+    {
+        var services = _services ?? throw new InvalidOperationException("AI Faces is not initialized.");
+        var service = services.GetRequiredService<AiFaceAnchorRebuildService>();
+        await AiFacesTaskContext.RunWithoutCallerAsync(() => service.RebuildAsync(progress, ct));
+    }
 
     private async Task RunCoverBackfillAsync(IReadOnlyDictionary<string, string>? parameters, Cove.Plugins.IJobProgress progress, CancellationToken ct)
     {
@@ -137,30 +219,67 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         var source = $"extension:{Id}";
         return
         [
-            new(WriteSettingsPermission, "AI Faces", "Change AI Faces settings.", Dangerous: true, Source: source, GrantToAdminsByDefault: true),
-            new(UploadReferencePermission, "AI Faces", "Upload and import AI.Faces .saie reference packs.", Dangerous: true, Source: source, GrantToAdminsByDefault: true),
-            new(DeleteReferencePermission, "AI Faces", "Remove the active AI.Faces reference pack.", Dangerous: true, Source: source, GrantToAdminsByDefault: true),
+            // Every AI Faces route needs faces.read, so the permissions to change what they show include it.
+            new(WriteSettingsPermission, "AI Faces", "Change AI Faces settings.", Dangerous: true, Implies: [Permissions.FacesRead], Source: source, GrantToAdminsByDefault: true),
+            new(UploadReferencePermission, "AI Faces", "Upload and import AI.Faces .saie reference packs.", Dangerous: true, Implies: [Permissions.FacesRead], Source: source, GrantToAdminsByDefault: true),
+            new(DeleteReferencePermission, "AI Faces", "Remove the active AI.Faces reference pack.", Dangerous: true, Implies: [Permissions.FacesRead], Source: source, GrantToAdminsByDefault: true),
             new(ApplyReferencePermission, "AI Faces", "Accept or reject AI.Faces reference identity suggestions.", Dangerous: true, Implies: [Cove.Core.Auth.Permissions.FacesWrite, Cove.Core.Auth.Permissions.PerformersWrite], Source: source, GrantToAdminsByDefault: true),
         ];
     }
 
     public override void MapEndpoints(IEndpointRouteBuilder endpoints)
     {
-        var group = endpoints.MapGroup("/api/ext/ai-faces").WithTags("AI.Faces");
+        // Deny by default: without Cove metadata the host lets an extension's routes through unauthenticated, which
+        // exposed the settings and reference packs to anonymous callers. Writes keep their own stricter checks.
+        var group = endpoints.MapGroup("/api/ext/ai-faces").WithTags("AI.Faces").RequireCovePermission(Permissions.FacesRead);
+
+        group.MapGet("/evidence/repair", async (AiFaceEvidenceRepair repair, IJobService jobs, ICurrentPrincipalAccessor principal, CancellationToken ct) =>
+        {
+            if (!CanRepair(principal)) return Results.NoContent();
+            if (AiFaceEvidenceRepair.Active(jobs) is { } job) return Results.Ok(new { jobId = job.Id });
+            var gaps = await repair.ScanAsync(ct);
+            return Results.Ok(gaps.GroupBy(g => g.HostType).Select(group => new
+            {
+                media = group.Key.ToString().ToLowerInvariant(),
+                files = group.Select(g => (g.HostId, g.Run)).Distinct().Count(),
+                tracks = group.Count()
+            }));
+        });
+
+        group.MapPost("/evidence/repair", async (string media, bool trial, int tracks, AiFaceEvidenceRepair repair, IJobService jobs,
+            ICurrentPrincipalAccessor principal, CancellationToken ct) =>
+        {
+            if (!CanRepair(principal)) return Results.Forbid();
+            if (media is not ("image" or "video")) return Results.BadRequest();
+            var gaps = (await repair.ScanAsync(ct)).Where(g => g.HostType.ToString().Equals(media, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (gaps.Count == 0) return Results.NoContent();
+            if (!trial && gaps.Count != tracks)
+                return Results.Conflict(new { error = "The number of tracks changed. Refresh the preview before starting." });
+            var jobId = repair.Start(jobs, gaps, trial);
+            return Results.Accepted($"/api/jobs/{jobId}", new { jobId });
+        });
 
         group.MapGet("/settings", async (IAiFacesSettingsStore settingsStore, CancellationToken ct) =>
             Results.Ok(await settingsStore.LoadAsync(ct)));
 
-        group.MapPut("/settings", async (AiFacesSettings settings, IAiFacesSettingsStore settingsStore, ICurrentPrincipalAccessor principalAccessor, CancellationToken ct) =>
+        group.MapPut("/settings", async ([FromBody] System.Text.Json.JsonElement changes, IAiFacesSettingsStore settingsStore, ICurrentPrincipalAccessor principalAccessor, CancellationToken ct) =>
         {
             if (RequirePermission(principalAccessor, WriteSettingsPermission) is { } denied)
                 return denied;
 
             try
             {
-                var normalized = settings.Normalize();
+                // The settings page sends only the settings it shows; the others keep their stored values.
+                var normalized = (await settingsStore.LoadAsync(ct)).WithChanges(changes);
                 await settingsStore.SaveAsync(normalized, ct);
                 return Results.Ok(normalized);
+            }
+            catch (System.Text.Json.JsonException ex)
+            {
+                return Results.Problem(
+                    title: "AI.Faces settings are not valid",
+                    detail: ex.Message,
+                    statusCode: StatusCodes.Status400BadRequest);
             }
             catch (Exception ex)
             {
@@ -302,8 +421,18 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
             entity.Property(item => item.IdentityId).HasColumnName("identity_id");
             entity.Property(item => item.ModelKey).HasColumnName("model_key");
             entity.Property(item => item.QualityScore).HasColumnName("quality_score");
+            entity.Property(item => item.AssetId).HasColumnName("asset_id");
             entity.Property(item => item.Vector).HasColumnName("vector");
             entity.HasIndex(item => item.IdentityId);
+        });
+
+        modelBuilder.Entity<ExtAiFacesSeenTogetherEntity>(entity =>
+        {
+            entity.ToTable("ext_ai_faces_seen_together");
+            entity.HasKey(item => new { item.LeftFaceKey, item.RightFaceKey });
+            entity.Property(item => item.LeftFaceKey).HasColumnName("left_face_key");
+            entity.Property(item => item.RightFaceKey).HasColumnName("right_face_key");
+            entity.HasIndex(item => item.RightFaceKey);
         });
     }
 
@@ -355,7 +484,28 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         Migration("002_add_identity_cover_time", """
             ALTER TABLE ext_ai_faces_identity ADD COLUMN IF NOT EXISTS cover_observed_at_seconds double precision NULL;
             """);
+
+        // Identity pairs seen in the same frame, kept so a later run never merges two people it once saw
+        // side by side. Keys are face keys rather than identity ids: a pair outlives a merge by moving to the
+        // surviving face, and a face the user merged in Cove keeps its identity row for undo.
+        Migration("003_add_seen_together_pairs", """
+            CREATE TABLE IF NOT EXISTS ext_ai_faces_seen_together (
+                left_face_key text NOT NULL,
+                right_face_key text NOT NULL,
+                PRIMARY KEY (left_face_key, right_face_key)
+            );
+            CREATE INDEX IF NOT EXISTS ix_ext_ai_faces_seen_together_right_face_key ON ext_ai_faces_seen_together (right_face_key);
+            """);
+
+        // Which file each anchor came from, so Cove's stored face vectors can be the anchors themselves, each
+        // attributed to the file it shows. Existing anchors keep null until a run or merge replaces them.
+        Migration("004_add_anchor_asset", """
+            ALTER TABLE ext_ai_faces_identity_anchor ADD COLUMN IF NOT EXISTS asset_id text NULL;
+            """);
     }
+
+    private static bool CanRepair(ICurrentPrincipalAccessor accessor)
+        => accessor.Current is { ReadRestrictedEntityKinds.Count: 0, ReadGrantedEntityKinds.Count: 0 } principal && principal.Has(Permissions.All);
 
     private static IResult? RequirePermission(ICurrentPrincipalAccessor principalAccessor, string permission)
     {
@@ -374,13 +524,15 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
 
 internal sealed class AiFacesContributor(
     AiFacePreparationService preparationService,
-    AiFacesPersistenceService persistenceService) : IAiCapabilityContributor
+    AiFacesPersistenceService persistenceService,
+    AiFaceIdentityWorkGate? workGate = null) : IAiCapabilityContributor
 {
     private const string FaceDetectionModel = "face_detector_torchexport";
     private const string FaceEmbeddingModel = "face_embedding_torchexport";
 
     private readonly AiFacePreparationService _preparationService = preparationService;
     private readonly AiFacesPersistenceService _persistenceService = persistenceService;
+    private readonly AiFaceIdentityWorkGate? _workGate = workGate;
 
     private static readonly AiCapabilityDescriptor Descriptor = new(
         "cove.community.ai.faces",
@@ -474,6 +626,9 @@ internal sealed class AiFacesContributor(
 
     public async Task<AiDispatchResult> DispatchAsync(AiDispatchRequest request, CancellationToken ct = default)
     {
+        // Held from deciding which faces the detections belong to until they are written, so a merge of a
+        // performer's faces cannot fold one of those faces away in between.
+        using var work = _workGate is null ? null : await _workGate.EnterRunAsync(ct);
         var outcome = await _preparationService.PrepareWithReportAsync(request, ct);
         var batch = outcome.Batch;
         var notes = new List<string>(batch.Notes);

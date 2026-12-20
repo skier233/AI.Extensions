@@ -40,6 +40,13 @@ internal sealed class SaieReferencePack(
 
     public float[] CentroidNorms { get; } = ComputeCentroidNorms(manifest.EmbeddingDim, centroids);
 
+    private readonly Lazy<Dictionary<string, SaieReferenceIdentity>> _byExternalId = new(() => identities
+        .GroupBy(static identity => identity.ExternalId, StringComparer.OrdinalIgnoreCase)
+        .ToDictionary(static g => g.Key, static g => g.First(), StringComparer.OrdinalIgnoreCase));
+
+    /// <summary>The identity with this site id, if the pack has one.</summary>
+    public SaieReferenceIdentity? FindIdentity(string externalId) => _byExternalId.Value.GetValueOrDefault(externalId);
+
     public ReadOnlySpan<float> GetCentroid(int ordinal)
     {
         if (ordinal < 0 || ordinal >= Identities.Count)

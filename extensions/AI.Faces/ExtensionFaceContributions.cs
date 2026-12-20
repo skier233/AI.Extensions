@@ -38,6 +38,15 @@ internal sealed class ExtensionFaceSuggester(IServiceScopeFactory scopeFactory) 
     }
 }
 
+internal sealed class ExtensionFaceLinkImpactProvider(IServiceScopeFactory scopeFactory) : IFaceLinkImpactProvider
+{
+    public async Task<IReadOnlyCollection<int>> FindFacesToRescoreAsync(IReadOnlyCollection<FaceLinkChange> changes, CancellationToken cancellationToken = default)
+    {
+        await using var scope = scopeFactory.CreateAsyncScope();
+        return await scope.ServiceProvider.GetRequiredService<AiFaceSuggester>().FindFacesToRescoreAsync(changes, cancellationToken);
+    }
+}
+
 internal sealed class ExtensionFaceSuggestionDecisionHandler(IServiceScopeFactory scopeFactory) : IFaceSuggestionDecisionHandler
 {
     public async Task<FaceSuggestionDecisionOutcome> TryHandleAsync(FaceSuggestionDecisionRequest request, CancellationToken cancellationToken = default)

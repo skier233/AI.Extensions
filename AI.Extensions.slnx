@@ -11,6 +11,7 @@
   </Folder>
   <Folder Name="/shared/">
     <Project Path="shared/AI.Extensions.Abstractions/AI.Extensions.Abstractions.csproj" />
+    <Project Path="shared/AI.Inference/AI.Inference.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/AI.Extensions.Tests/AI.Extensions.Tests.csproj" />

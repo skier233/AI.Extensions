@@ -34,6 +34,60 @@ public sealed class AiFacesPreparationServiceTests
         Assert.Empty((await store.LoadAsync()).Identities);
     }
 
+    [Theory]
+    [InlineData(false, 2)]
+    [InlineData(true, 3)]
+    public async Task Prepare_NeverMergesIdentitiesWhoseFacesAreLinkedToDifferentPerformers(bool linkedToDifferentPerformers, int expectedIdentities)
+    {
+        var store = new InMemoryFaceIdentityStore();
+        await store.SaveAsync(new FaceIdentitySnapshot
+        {
+            Identities =
+            [
+                PromotedIdentity("face-0001", [1f, 0f, 0f]),
+                PromotedIdentity("face-0002", [0.999f, 0.04f, 0f]),
+            ],
+        });
+        var links = linkedToDifferentPerformers
+            ? AiFaceLinkedPerformers.FromLinks([new("face-0001", 1), new("face-0002", 2)])
+            : null;
+        var service = CreateService(store, ShortVideoPromotionSettings(), linkedPerformers: links);
+
+        await service.PrepareAsync(BuildImageRequest("image-other", 0.95, 24.0, [0f, 0f, 1f]));
+
+        Assert.Equal(expectedIdentities, (await store.LoadAsync()).Identities.Count);
+    }
+
+    private static StoredFaceIdentity PromotedIdentity(string faceKey, List<float> vector)
+        => new()
+        {
+            FaceKey = faceKey,
+            LifecycleStatus = StoredFaceIdentityLifecycle.Promoted,
+            PromotionReason = "video-evidence",
+            ObservationCount = 4,
+            AssetIds = [$"asset-{faceKey}"],
+            Anchors = [new StoredFaceAnchor { ModelKey = "face_embedding_torchexport", QualityScore = 20.0, Vector = vector }],
+        };
+
+    [Fact]
+    public async Task Prepare_DoesNotAssignNewEvidenceToAManuallyMergedFace()
+    {
+        var store = new InMemoryFaceIdentityStore();
+        await store.SaveAsync(new FaceIdentitySnapshot
+        {
+            NextIdentityOrdinal = 2,
+            Identities = [PromotedIdentity("face-0001", [1f, 0f])],
+        });
+        var links = AiFaceLinkedPerformers.FromLinks([]);
+        links.MergedFaceKeys.Add("face-0001");
+        var service = CreateService(store, ShortVideoPromotionSettings(), linkedPerformers: links);
+
+        var batch = await service.PrepareAsync(BuildImageRequest("image-a", 0.95, 24.0, [1f, 0f]));
+
+        Assert.Equal("face-0002", Assert.Single(batch.Faces).FaceKey);
+        Assert.Equal(2, (await store.LoadAsync()).Identities.Count);
+    }
+
     [Fact]
     public async Task Prepare_ReusesExistingIdentityForHighQualityMatchingFace()
     {
@@ -581,6 +635,58 @@ public sealed class AiFacesPreparationServiceTests
         Assert.Equal(2, batch.Faces.Count);
         Assert.Equal(2, batch.FaceAppearances.Count);
         Assert.Contains(batch.Notes, note => note.Contains("identityConcurrencyBlocks=1", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Prepare_ReanalysisKeepsCoPerformersSeparate()
+    {
+        // Re-analysing the same video must not undo what the first run established. Before the fix the
+        // first reconciliation pass of the second run treated both stored identities as fragments of the
+        // video being processed and merged them at the relaxed same-asset floor, before this run's
+        // same-frame evidence existed, then minted a new face for the second performer.
+        var store = new InMemoryFaceIdentityStore();
+        var service = CreateService(store, ShortVideoPromotionSettings());
+        IReadOnlyList<AiCapabilityClaim> claims =
+        [
+            new AiCapabilityClaim("faces.video.detection", "Video Face Detection", AiMediaKinds.Video, "detection", "frame", "frames"),
+            new AiCapabilityClaim("faces.video.embedding", "Video Face Identity Embeddings", AiMediaKinds.Video, "embedding", "region", "regions", FromDetection: "face_detector_torchexport"),
+        ];
+
+        var result = new AiAnalyzeResult
+        {
+            MediaKind = AiMediaKinds.Video,
+            AssetId = "co-performers",
+            FrameIntervalSeconds = 1,
+            Frames =
+            [
+                CreateVideoFrame(
+                    1,
+                    1,
+                    [
+                        (new AiBoundingBox(0.10, 0.10, 0.30, 0.32), (IReadOnlyList<float>)new float[] { 1f, 0f }),
+                        (new AiBoundingBox(0.55, 0.10, 0.75, 0.32), (IReadOnlyList<float>)new float[] { 0.55f, 0.8351647f }),
+                    ]),
+                CreateVideoFrame(
+                    2,
+                    2,
+                    [
+                        (new AiBoundingBox(0.12, 0.10, 0.32, 0.32), (IReadOnlyList<float>)new float[] { 1f, 0f }),
+                        (new AiBoundingBox(0.57, 0.10, 0.77, 0.32), (IReadOnlyList<float>)new float[] { 0.55f, 0.8351647f }),
+                    ]),
+            ],
+        };
+
+        await service.PrepareAsync(AiTestData.CreateRequest(AiMediaKinds.Video, claims, result, "co-performers"));
+        var firstKeys = (await store.LoadAsync()).Identities.Select(static identity => identity.FaceKey).Order().ToArray();
+        Assert.Equal(2, firstKeys.Length);
+
+        var batch = await service.PrepareAsync(AiTestData.CreateRequest(AiMediaKinds.Video, claims, result, "co-performers"));
+        var snapshot = await store.LoadAsync();
+        Assert.Equal(firstKeys, snapshot.Identities.Select(static identity => identity.FaceKey).Order().ToArray());
+
+        Assert.Equal(2, snapshot.Identities.Count);
+        Assert.Equal(2, batch.Faces.Count);
+        Assert.Equal(2, batch.FaceAppearances.Count);
     }
 
     [Fact]
@@ -1470,10 +1576,17 @@ public sealed class AiFacesPreparationServiceTests
     private static AiFacePreparationService CreateService(
         InMemoryFaceIdentityStore store,
         AiFacesSettings? settings = null,
-        AiFaceReferencePackStore? referencePackStore = null)
+        AiFaceReferencePackStore? referencePackStore = null,
+        AiFaceLinkedPerformers? linkedPerformers = null)
     {
         AiFacesSettingsRuntime.Attach(new InMemoryAiFacesSettingsStore(settings));
-        return new AiFacePreparationService(store, new AiAssetFaceClusterer(), new AiFaceIdentityReconciler(), referencePackStore);
+        return new AiFacePreparationService(
+            store,
+            new AiAssetFaceClusterer(),
+            new AiFaceIdentityReconciler(),
+            referencePackStore,
+            exclusionStore: null,
+            linkedPerformers is null ? null : (_, _) => Task.FromResult(linkedPerformers));
     }
 
     private static AiFacesSettings ShortVideoPromotionSettings()
@@ -1663,6 +1776,9 @@ public sealed class AiFacesPreparationServiceTests
         public Task<FaceIdentityTransaction> BeginFullAsync(CancellationToken ct = default)
             => Begin();
 
+        public Task<FaceIdentityTransaction> BeginForFaceKeysAsync(IReadOnlyCollection<string> faceKeys, CancellationToken ct = default)
+            => Begin();
+
         public Task DeleteByFaceKeyAsync(string faceKey, CancellationToken ct = default)
         {
             _snapshot.Identities.RemoveAll(identity => string.Equals(identity.FaceKey, faceKey, StringComparison.Ordinal));
@@ -1682,6 +1798,7 @@ public sealed class AiFacesPreparationServiceTests
             => new()
             {
                 NextIdentityOrdinal = source.NextIdentityOrdinal,
+                SeenTogether = [.. source.SeenTogether],
                 Identities = source.Identities.Select(static identity => new StoredFaceIdentity
                 {
                     FaceKey = identity.FaceKey,

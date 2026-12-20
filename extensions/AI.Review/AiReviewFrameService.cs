@@ -162,19 +162,30 @@ internal sealed class AiReviewFrameService
         }
     }
 
+    /// <summary>
+    /// Each argument stays whole, so a path holding a quote or a backslash is still one argument.
+    /// </summary>
+    internal static IReadOnlyList<string> FrameArguments(string videoPath, double seconds, string outputPath, int? width, int quality) =>
+    [
+        "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-ss", Math.Max(0, seconds).ToString("0.###", CultureInfo.InvariantCulture), "-i", videoPath,
+        "-an", "-sn", "-dn", "-frames:v", "1",
+        .. width is { } w && w > 0 ? ["-vf", $"scale={w}:-2"] : Array.Empty<string>(),
+        "-q:v", quality.ToString(CultureInfo.InvariantCulture), "-f", "image2", outputPath,
+    ];
+
     private async Task<bool> RunFfmpegAsync(string videoPath, double seconds, string outputPath, int? width, int quality, CancellationToken ct)
     {
-        var scaleFilter = width is { } w && w > 0 ? $" -vf scale={w}:-2" : string.Empty;
-        var seek = Math.Max(0, seconds).ToString("0.###", CultureInfo.InvariantCulture);
         var psi = new ProcessStartInfo
         {
             FileName = ResolveFfmpegPath(),
-            Arguments = $"-hide_banner -loglevel error -nostdin -y -ss {seek} -i \"{videoPath}\" -an -sn -dn -frames:v 1{scaleFilter} -q:v {quality} -f image2 \"{outputPath}\"",
             UseShellExecute = false,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true,
         };
+        foreach (var argument in FrameArguments(videoPath, seconds, outputPath, width, quality))
+            psi.ArgumentList.Add(argument);
 
         Process? process;
         try

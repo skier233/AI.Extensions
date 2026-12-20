@@ -27,6 +27,9 @@ internal interface IFaceIdentityStore
 
     Task<FaceIdentityTransaction> BeginFullAsync(CancellationToken ct = default);
 
+    /// <summary>Loads exactly the identities with these face keys, for a pass scoped to known faces.</summary>
+    Task<FaceIdentityTransaction> BeginForFaceKeysAsync(IReadOnlyCollection<string> faceKeys, CancellationToken ct = default);
+
     Task DeleteByFaceKeyAsync(string faceKey, CancellationToken ct = default);
 
     Task ClearAllAsync(CancellationToken ct = default);
@@ -44,22 +47,27 @@ internal sealed class DbFaceIdentityStore(
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     private bool _importChecked;
+    private int? _highestOrdinal;
 
     public Task<FaceIdentityTransaction> BeginIncrementalAsync(
         IReadOnlyList<IReadOnlyList<float>> queryVectors,
         IReadOnlyCollection<string> referenceExternalIds,
         int candidateK,
         CancellationToken ct = default)
-        => BeginAsync(loadAll: false, queryVectors, referenceExternalIds, candidateK, ct);
+        => BeginAsync(loadAll: false, queryVectors, referenceExternalIds, candidateK, faceKeys: null, ct);
 
     public Task<FaceIdentityTransaction> BeginFullAsync(CancellationToken ct = default)
-        => BeginAsync(loadAll: true, [], [], 0, ct);
+        => BeginAsync(loadAll: true, [], [], 0, faceKeys: null, ct);
+
+    public Task<FaceIdentityTransaction> BeginForFaceKeysAsync(IReadOnlyCollection<string> faceKeys, CancellationToken ct = default)
+        => BeginAsync(loadAll: false, [], [], 0, faceKeys, ct);
 
     private async Task<FaceIdentityTransaction> BeginAsync(
         bool loadAll,
         IReadOnlyList<IReadOnlyList<float>> queryVectors,
         IReadOnlyCollection<string> referenceExternalIds,
         int candidateK,
+        IReadOnlyCollection<string>? faceKeys,
         CancellationToken ct)
     {
         await _gate.WaitAsync(ct);
@@ -76,6 +84,19 @@ internal sealed class DbFaceIdentityStore(
             if (loadAll)
             {
                 baseline = await identities.Include(item => item.Anchors).ToListAsync(ct);
+            }
+            else if (faceKeys is not null)
+            {
+                var keys = faceKeys
+                    .Where(static value => !string.IsNullOrWhiteSpace(value))
+                    .Distinct(StringComparer.Ordinal)
+                    .ToArray();
+                baseline = keys.Length == 0
+                    ? []
+                    : await identities
+                        .Include(item => item.Anchors)
+                        .Where(item => keys.Contains(item.FaceKey))
+                        .ToListAsync(ct);
             }
             else
             {
@@ -96,15 +117,30 @@ internal sealed class DbFaceIdentityStore(
             }
 
             // NextIdentityOrdinal must stay globally unique even though we only loaded a subset.
+            // A merge removes the identity but leaves its Cove face available for undo. Reserve those
+            // keys once on startup, then keep the high-water mark under the same gate as allocation.
+            if (_highestOrdinal is null)
+            {
+                var keys = await db.Set<Cove.Core.Entities.Face>().AsNoTracking().IgnoreQueryFilters()
+                    .Where(face => face.PrimarySourceKey != null && face.PrimarySourceKey.StartsWith("face-"))
+                    .Select(face => face.PrimarySourceKey!)
+                    .ToListAsync(ct);
+                _highestOrdinal = keys.Select(static key => int.TryParse(key.AsSpan(5), out var value) ? value : 0)
+                    .DefaultIfEmpty().Max();
+            }
             var maxOrdinal = await identities.Select(item => (int?)item.Ordinal).MaxAsync(ct) ?? 0;
+            _highestOrdinal = Math.Max(_highestOrdinal.Value, maxOrdinal);
 
+            var loadedKeys = baseline.Select(static item => item.FaceKey).ToArray();
+            var seenTogether = await LoadSeenTogetherAsync(db, loadedKeys, ct);
             var snapshot = new FaceIdentitySnapshot
             {
-                NextIdentityOrdinal = maxOrdinal + 1,
+                NextIdentityOrdinal = checked(_highestOrdinal.Value + 1),
                 Identities = baseline.Select(ToStored).ToList(),
             };
+            snapshot.AddSeenTogether(seenTogether);
 
-            var transaction = new DbFaceIdentityTransaction(scope, db, _gate, baseline, snapshot);
+            var transaction = new DbFaceIdentityTransaction(scope, db, _gate, baseline, snapshot, seenTogether);
             scope = null; // ownership transferred to the transaction
             return transaction;
         }
@@ -132,6 +168,9 @@ internal sealed class DbFaceIdentityStore(
             await db.Set<ExtAiFacesIdentityEntity>()
                 .Where(item => item.FaceKey == faceKey)
                 .ExecuteDeleteAsync(ct);
+            await db.Set<ExtAiFacesSeenTogetherEntity>()
+                .Where(item => item.LeftFaceKey == faceKey || item.RightFaceKey == faceKey)
+                .ExecuteDeleteAsync(ct);
         }
         finally
         {
@@ -149,11 +188,33 @@ internal sealed class DbFaceIdentityStore(
             // Delete anchors first (no cascade guarantee on a bulk identity delete across providers).
             await db.Set<ExtAiFacesIdentityAnchorEntity>().ExecuteDeleteAsync(ct);
             await db.Set<ExtAiFacesIdentityEntity>().ExecuteDeleteAsync(ct);
+            // Face keys restart after a full clear, so old pairs would bind to unrelated new faces.
+            await db.Set<ExtAiFacesSeenTogetherEntity>().ExecuteDeleteAsync(ct);
+            _highestOrdinal = null;
         }
         finally
         {
             _gate.Release();
         }
+    }
+
+    // Every stored pair naming a loaded identity, including pairs whose other face was not loaded: a merge
+    // in this transaction must be able to move those onto the survivor.
+    private static async Task<IReadOnlyList<AiFaceIdentityExclusionPair>> LoadSeenTogetherAsync(
+        DbContext db,
+        IReadOnlyCollection<string> faceKeys,
+        CancellationToken ct)
+    {
+        if (faceKeys.Count == 0)
+        {
+            return [];
+        }
+
+        var rows = await db.Set<ExtAiFacesSeenTogetherEntity>().AsNoTracking()
+            .Where(item => faceKeys.Contains(item.LeftFaceKey) || faceKeys.Contains(item.RightFaceKey))
+            .Select(static item => new { item.LeftFaceKey, item.RightFaceKey })
+            .ToListAsync(ct);
+        return rows.Select(static row => new AiFaceIdentityExclusionPair(row.LeftFaceKey, row.RightFaceKey)).ToArray();
     }
 
     private static async Task<HashSet<int>> ResolveCandidateIdentityIdsAsync(
@@ -177,19 +238,12 @@ internal sealed class DbFaceIdentityStore(
 
         if (usePgvector)
         {
-            // pgvector cosine-distance KNN (the `<=>` operator), same translation the host's
-            // EmbeddingService uses. AsNoTracking keeps these throwaway rows out of the change tracker so
-            // they don't collide with the tracked baseline loaded afterwards.
+            // Indexed snapshot search (see AiFaceAnchorSearch); it reads raw rows, so nothing enters the
+            // change tracker ahead of the tracked baseline loaded afterwards.
             foreach (var values in vectors)
             {
-                var query = new Vector(values);
-                var matches = await anchors
-                    .AsNoTracking()
-                    .OrderBy(anchor => anchor.Vector.CosineDistance(query))
-                    .Take(candidateK)
-                    .Select(anchor => anchor.IdentityId)
-                    .ToListAsync(ct);
-                ids.UnionWith(matches);
+                var matches = await AiFaceAnchorSearch.NearestAsync(db, values, candidateK, excludeIdentityId: null, ct);
+                ids.UnionWith(matches.Select(static match => match.IdentityId));
             }
 
             return ids;
@@ -297,6 +351,7 @@ internal sealed class DbFaceIdentityStore(
         {
             ModelKey = anchor.ModelKey,
             QualityScore = anchor.QualityScore,
+            AssetId = anchor.AssetId,
             Vector = new Vector(anchor.Vector.ToArray()),
         };
 
@@ -333,6 +388,7 @@ internal sealed class DbFaceIdentityStore(
                     ModelKey = anchor.ModelKey,
                     QualityScore = anchor.QualityScore,
                     Vector = anchor.Vector.ToArray().ToList(),
+                    AssetId = anchor.AssetId,
                 })
                 .ToList(),
         };

@@ -7,6 +7,7 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\\..\\shared\\AI.Extensions.Abstractions\\AI.Extensions.Abstractions.csproj" />
+    <ProjectReference Include="../../shared/AI.Inference/AI.Inference.csproj" />
   </ItemGroup>
 
   <!-- Cove host contracts are referenced centrally and compile-only by ..\..\Directory.Build.targets. -->

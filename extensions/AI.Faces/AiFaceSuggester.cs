@@ -1,10 +1,18 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Logging;
 using Cove.Core.DTOs;
 using Cove.Core.Entities;
 using Cove.Core.Interfaces;
 
+using Microsoft.EntityFrameworkCore;
+
 namespace AI.Faces;
 
-internal sealed class AiFaceSuggester(
+internal sealed partial class AiFaceSuggester(
     IFaceRepository faceRepository,
     IEmbeddingRepository embeddingRepository,
     IDetectionRepository detectionRepository,
@@ -13,15 +21,21 @@ internal sealed class AiFaceSuggester(
     IEmbeddingService embeddingService,
     AiFaceReferencePackStore referencePackStore,
     AiFaceReferenceSuggestionDecisionStore referenceSuggestionDecisionStore,
-    AiFaceReferencePerformerResolver referencePerformerResolver) : IFaceSuggester
+    AiFaceReferencePerformerResolver referencePerformerResolver,
+    DbContext db,
+    ILogger<AiFaceSuggester>? logger = null) : IFaceSuggester
 {
     private const int SourceEmbeddingCount = 4;
+    // Measured on a real library: querying with 1 snapshot found 337 correct performers at 99% precision,
+    // 4 found 376 and 12 found 379, so 8 keeps nearly all the gain at two thirds of the cost of 12.
+    private const int SnapshotQueryCount = 8;
     private const int CandidateK = 40;
     private const int ReferenceCandidateK = 12;
     private const int EvidencePerSuggestion = 3;
     // When two or more distinct reference identities each clear this confidence for the same face we
     // treat them as conflicting and damp them so neither auto-links; the user decides.
-    private const float ReferenceConflictConfidence = 55f;
+    // On the calibrated scale; a raw 55 under the old scoring, where this check started, now reads about 81.
+    private const float ReferenceConflictConfidence = 80f;
     private const float ReferenceConflictDampening = 0.85f;
 
     public Task<IReadOnlyList<FaceSuggestionDto>> SuggestForAsync(int faceId, int maxResults, CancellationToken cancellationToken = default)
@@ -44,6 +58,7 @@ internal sealed class AiFaceSuggester(
         if (distinctFaceIds.Length == 0)
             return new Dictionary<int, IReadOnlyList<FaceSuggestionDto>>();
 
+        var timer = Stopwatch.StartNew();
         var eligibleFaces = await faceRepository.FindFacesAsync(new FaceFilter
         {
             Ids = distinctFaceIds,
@@ -63,53 +78,44 @@ internal sealed class AiFaceSuggester(
 
         var sourceEmbeddingsByFaceId = allSourceEmbeddings
             .OrderByDescending(static e => e.CreatedAt)
+            .ThenByDescending(static e => e.Id)
             .GroupBy(static e => e.HostId)
             .ToDictionary(static g => g.Key, static g => (IReadOnlyList<Embedding>)g.Take(SourceEmbeddingCount).ToArray());
 
+        var sourcesMs = timer.ElapsedMilliseconds;
         var referenceSuggestionsByFaceId = options.IncludeReferenceMatches && sourceEmbeddingsByFaceId.Count > 0
             ? await BuildReferenceSuggestionsByFaceAsync(sourceEmbeddingsByFaceId, maxResults, cancellationToken)
             : new Dictionary<int, IReadOnlyList<FaceSuggestionDto>>();
 
+        var referencesMs = timer.ElapsedMilliseconds;
+        var rawByFace = await FindLocalMatchesAsync(eligibleFaces, cancellationToken);
+
+        var searchMs = timer.ElapsedMilliseconds;
+        // Metadata-server ids of the performers the suggestions name, for performers without an image of their own.
+        var remoteIdsByPerformerId = new Dictionary<int, PerformerRemoteId[]>();
+        var candidates = await LoadCandidatesAsync(rawByFace.Values.SelectMany(static rows => rows), cancellationToken, remoteIdsByPerformerId);
         var suggestionsByFaceId = new Dictionary<int, IReadOnlyList<FaceSuggestionDto>>();
-        foreach (var faceId in eligibleFaceIds)
+        foreach (var (faceId, rawMatches) in rawByFace)
         {
-            var rawMatches = new List<RawFaceMatch>();
-            if (sourceEmbeddingsByFaceId.TryGetValue(faceId, out var faceSourceEmbeddings) && faceSourceEmbeddings.Count > 0)
-            {
-                foreach (var sourceEmbedding in faceSourceEmbeddings)
-                {
-                    var nearest = await embeddingService.KnnAsync(
-                        sourceEmbedding.Vector,
-                        CandidateK,
-                        new EmbeddingSearchOptions
-                        {
-                            HostType = EmbeddingHostType.Face,
-                            KindFamily = sourceEmbedding.KindFamily,
-                            Modality = sourceEmbedding.Modality,
-                            IsSemantic = sourceEmbedding.IsSemantic,
-                            SourceKey = sourceEmbedding.SourceKey,
-                        },
-                        cancellationToken);
-
-                    rawMatches.AddRange(nearest
-                        .Where(match => match.Embedding.HostId != faceId)
-                        .Select(match => new RawFaceMatch(match.Embedding.HostId, ClampSimilarity(1f - match.Distance))));
-                }
-            }
-
-            var localSuggestions = rawMatches.Count == 0 ? [] : await BuildLocalSuggestionsAsync(rawMatches, cancellationToken);
+            var localSuggestions = BuildLocalSuggestions(rawMatches, candidates);
             referenceSuggestionsByFaceId.TryGetValue(faceId, out var referenceSuggestions);
             suggestionsByFaceId[faceId] = MergeAndRankSuggestions(localSuggestions, referenceSuggestions ?? []);
         }
 
-        return await ApplyHostEvidenceBoostForBatchAsync(eligibleFaceIds, suggestionsByFaceId, maxResults, cancellationToken);
+        var rankingMs = timer.ElapsedMilliseconds;
+        var results = await ApplyHostEvidenceBoostForBatchAsync(eligibleFaceIds, suggestionsByFaceId, maxResults, cancellationToken, remoteIdsByPerformerId);
+        results = await FillMissingPerformerImagesAsync(results, remoteIdsByPerformerId, cancellationToken);
+        logger?.LogDebug("Face suggestions for {Count} faces. Sources {Sources}ms, references {References}ms, local search {Search}ms, ranking {Ranking}ms, host evidence {Evidence}ms",
+            eligibleFaceIds.Length, sourcesMs, referencesMs - sourcesMs, searchMs - referencesMs, rankingMs - searchMs, timer.ElapsedMilliseconds - rankingMs);
+        return results;
     }
 
     private async Task<IReadOnlyDictionary<int, IReadOnlyList<FaceSuggestionDto>>> ApplyHostEvidenceBoostForBatchAsync(
         IReadOnlyCollection<int> faceIds,
         IReadOnlyDictionary<int, IReadOnlyList<FaceSuggestionDto>> suggestionsByFaceId,
         int maxResults,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Dictionary<int, PerformerRemoteId[]>? remoteIdsByPerformerId = null)
     {
         var distinctFaceIds = faceIds.Where(static id => id > 0).Distinct().ToArray();
         if (distinctFaceIds.Length == 0)
@@ -169,6 +175,15 @@ internal sealed class AiFaceSuggester(
             ? await imageRepository.GetImagePerformersAsync(allImageIds, cancellationToken)
             : [];
 
+        if (remoteIdsByPerformerId is not null)
+        {
+            foreach (var performer in videoPerformers.Select(static vp => vp.Performer).Concat(imagePerformers.Select(static ip => ip.Performer)))
+            {
+                if (performer is not null && string.IsNullOrWhiteSpace(performer.ImageBlobId) && performer.RemoteIds.Count > 0)
+                    remoteIdsByPerformerId.TryAdd(performer.Id, [.. performer.RemoteIds]);
+            }
+        }
+
         var videoPerformerEvidenceByHostId = videoPerformers
             .Where(static vp => vp.Performer != null)
             .Select(vp => new HostPerformerEvidence(
@@ -188,6 +203,11 @@ internal sealed class AiFaceSuggester(
             .GroupBy(static evidence => int.Parse(evidence.HostKey["image:".Length..]))
             .ToDictionary(static g => g.Key, static g => g.ToArray());
 
+        var explainedPerformerIdsByHostKey = await LoadPerformersExplainedByLinkedFacesAsync(
+            videoPerformerEvidenceByHostId.Keys.ToArray(),
+            imagePerformerEvidenceByHostId.Keys.ToArray(),
+            cancellationToken);
+
         var boostedByFaceId = new Dictionary<int, IReadOnlyList<FaceSuggestionDto>>();
         foreach (var faceId in distinctFaceIds)
         {
@@ -200,6 +220,8 @@ internal sealed class AiFaceSuggester(
             var hostPerformers = videoIds
                 .SelectMany(id => videoPerformerEvidenceByHostId.GetValueOrDefault(id) ?? [])
                 .Concat(imageIds.SelectMany(id => imagePerformerEvidenceByHostId.GetValueOrDefault(id) ?? []))
+                .Where(evidence => !explainedPerformerIdsByHostKey.TryGetValue(evidence.HostKey, out var explained)
+                    || !explained.Contains(evidence.PerformerId))
                 .ToArray();
             suggestionsByFaceId.TryGetValue(faceId, out var suggestions);
             var boosted = ApplyHostEvidenceBoost(suggestions ?? [], hostPerformers, hostKeys, maxResults);
@@ -208,6 +230,45 @@ internal sealed class AiFaceSuggester(
         }
 
         return boostedByFaceId;
+    }
+
+    // A performer tagged on a video or image is evidence for an unlinked face there only while no other face accounts
+    // for the tag. Once another face on the same video or image is linked to that performer, the tag is explained
+    // (linking a face is itself what tags its videos and images), and the unlinked face is more likely someone else:
+    // two faces of one performer on the same video or image are rare. Counting the tag anyway suggests the co-star
+    // for every other face in the picture, with a confidence that can outrank a real visual match.
+    //
+    // Every face the suggester scores is unlinked, so any linked face on the host is another face. Looks only at
+    // stored appearances; a linked face known to a host through detections alone does not explain its tag.
+    private async Task<IReadOnlyDictionary<string, HashSet<int>>> LoadPerformersExplainedByLinkedFacesAsync(
+        IReadOnlyCollection<int> taggedVideoIds,
+        IReadOnlyCollection<int> taggedImageIds,
+        CancellationToken cancellationToken)
+    {
+        var explained = new Dictionary<string, HashSet<int>>(StringComparer.OrdinalIgnoreCase);
+        if (taggedVideoIds.Count == 0 && taggedImageIds.Count == 0)
+            return explained;
+
+        var linkedFaces = db.Set<Face>().AsNoTracking()
+            .Where(static face => face.PerformerId != null && face.MergedIntoFaceId == null);
+        var rows = await db.Set<FaceAppearance>().AsNoTracking()
+            .Where(appearance =>
+                (appearance.HostType == FaceAppearanceHostType.Video && taggedVideoIds.Contains(appearance.HostId))
+                || (appearance.HostType == FaceAppearanceHostType.Image && taggedImageIds.Contains(appearance.HostId)))
+            .Join(linkedFaces, static appearance => appearance.FaceId, static face => face.Id,
+                static (appearance, face) => new { appearance.HostType, appearance.HostId, PerformerId = face.PerformerId!.Value })
+            .Distinct()
+            .ToListAsync(cancellationToken);
+
+        foreach (var row in rows)
+        {
+            var hostKey = row.HostType == FaceAppearanceHostType.Video ? $"video:{row.HostId}" : $"image:{row.HostId}";
+            if (!explained.TryGetValue(hostKey, out var performerIds))
+                explained[hostKey] = performerIds = [];
+            performerIds.Add(row.PerformerId);
+        }
+
+        return explained;
     }
 
     private static IReadOnlyList<FaceSuggestionDto> ApplyHostEvidenceBoost(
@@ -273,9 +334,99 @@ internal sealed class AiFaceSuggester(
             .ToList();
     }
 
-    private async Task<IReadOnlyList<FaceSuggestionDto>> BuildLocalSuggestionsAsync(IReadOnlyList<RawFaceMatch> rawMatches, CancellationToken cancellationToken)
+    // Local matches come from face snapshots, not Cove's per-track vectors: each face queries with its first
+    // SnapshotQueryCount snapshots (they are stored in coverage order, so these are its most representative
+    // looks) and searches every other face's snapshots. A hit on a face the user merged into another counts for
+    // the face it was merged into, whose looks it still is.
+    private async Task<Dictionary<int, List<RawFaceMatch>>> FindLocalMatchesAsync(IReadOnlyList<Face> faces, CancellationToken cancellationToken)
+    {
+        var rawByFace = faces.ToDictionary(static face => face.Id, static _ => new List<RawFaceMatch>());
+        var faceIdByKey = faces.Where(static face => !string.IsNullOrWhiteSpace(face.PrimarySourceKey))
+            .GroupBy(static face => face.PrimarySourceKey!, StringComparer.Ordinal)
+            .ToDictionary(static group => group.Key, static group => group.First().Id, StringComparer.Ordinal);
+        if (faceIdByKey.Count == 0)
+            return rawByFace;
+
+        var keys = faceIdByKey.Keys.ToArray();
+        var identities = await db.Set<ExtAiFacesIdentityEntity>().AsNoTracking()
+            .Where(identity => keys.Contains(identity.FaceKey))
+            .Select(identity => new { identity.Id, identity.FaceKey })
+            .ToListAsync(cancellationToken);
+        var identityIds = identities.Select(static identity => identity.Id).ToArray();
+        var snapshots = (await db.Set<ExtAiFacesIdentityAnchorEntity>().AsNoTracking()
+                .Where(anchor => identityIds.Contains(anchor.IdentityId))
+                .Select(anchor => new { anchor.Id, anchor.IdentityId, anchor.Vector })
+                .ToListAsync(cancellationToken))
+            .GroupBy(static anchor => anchor.IdentityId)
+            .ToDictionary(static group => group.Key, static group => group.OrderBy(static anchor => anchor.Id)
+                .Take(SnapshotQueryCount).Select(static anchor => anchor.Vector.ToArray()).ToArray());
+
+        var hitsByFace = new Dictionary<int, List<AiFaceAnchorSearch.AnchorMatch>>();
+        foreach (var identity in identities)
+        {
+            var faceId = faceIdByKey[identity.FaceKey];
+            if (!snapshots.TryGetValue(identity.Id, out var queries))
+                continue;
+            var hits = hitsByFace[faceId] = [];
+            foreach (var query in queries)
+                hits.AddRange(await AiFaceAnchorSearch.NearestAsync(db, query, CandidateK, identity.Id, cancellationToken));
+        }
+
+        var faceIdByIdentity = await ResolveFacesOfIdentitiesAsync(
+            hitsByFace.Values.SelectMany(static hits => hits).Select(static hit => hit.IdentityId).Distinct().ToArray(),
+            cancellationToken);
+        foreach (var (faceId, hits) in hitsByFace)
+        {
+            rawByFace[faceId].AddRange(hits
+                .Where(hit => faceIdByIdentity.TryGetValue(hit.IdentityId, out var matchedFaceId) && matchedFaceId != faceId)
+                .Select(hit => new RawFaceMatch(faceIdByIdentity[hit.IdentityId], ClampSimilarity(hit.Similarity))));
+        }
+
+        return rawByFace;
+    }
+
+    private async Task<Dictionary<int, int>> ResolveFacesOfIdentitiesAsync(IReadOnlyCollection<int> identityIds, CancellationToken cancellationToken)
+    {
+        if (identityIds.Count == 0)
+            return [];
+        var keyByIdentity = await db.Set<ExtAiFacesIdentityEntity>().AsNoTracking()
+            .Where(identity => identityIds.Contains(identity.Id))
+            .ToDictionaryAsync(static identity => identity.Id, static identity => identity.FaceKey, cancellationToken);
+        var keys = keyByIdentity.Values.Distinct(StringComparer.Ordinal).ToArray();
+        var faces = await db.Set<Face>().AsNoTracking()
+            .Where(face => face.PrimarySourceKey != null && keys.Contains(face.PrimarySourceKey))
+            .Select(face => new { face.Id, face.PrimarySourceKey, face.MergedIntoFaceId })
+            .ToListAsync(cancellationToken);
+        var mergedInto = faces.ToDictionary(static face => face.Id, static face => face.MergedIntoFaceId);
+        // Follow merge chains; a few hops is plenty, and a cycle cannot loop forever.
+        for (var hop = 0; hop < 8; hop++)
+        {
+            var missing = mergedInto.Values.Where(target => target is { } id && !mergedInto.ContainsKey(id)).Select(static target => target!.Value).Distinct().ToArray();
+            if (missing.Length == 0)
+                break;
+            foreach (var face in await db.Set<Face>().AsNoTracking().Where(face => missing.Contains(face.Id))
+                         .Select(face => new { face.Id, face.MergedIntoFaceId }).ToListAsync(cancellationToken))
+                mergedInto[face.Id] = face.MergedIntoFaceId;
+        }
+
+        int Survivor(int faceId)
+        {
+            for (var hop = 0; hop < 8 && mergedInto.TryGetValue(faceId, out var target) && target is { } next; hop++)
+                faceId = next;
+            return faceId;
+        }
+
+        var faceIdByKey = faces.GroupBy(static face => face.PrimarySourceKey!, StringComparer.Ordinal)
+            .ToDictionary(static group => group.Key, static group => group.First().Id, StringComparer.Ordinal);
+        return keyByIdentity
+            .Where(entry => faceIdByKey.ContainsKey(entry.Value))
+            .ToDictionary(static entry => entry.Key, entry => Survivor(faceIdByKey[entry.Value]));
+    }
+
+    private async Task<Dictionary<int, CandidateFaceMatch>> LoadCandidatesAsync(IEnumerable<RawFaceMatch> rawMatches, CancellationToken cancellationToken, Dictionary<int, PerformerRemoteId[]>? remoteIdsByPerformerId = null)
     {
         var candidateFaceIds = rawMatches.Select(static m => m.FaceId).Distinct().ToArray();
+        if (candidateFaceIds.Length == 0) return [];
         var candidateFaces = await faceRepository.FindFacesAsync(new FaceFilter
         {
             Ids = candidateFaceIds,
@@ -286,35 +437,40 @@ internal sealed class AiFaceSuggester(
         }, tracking: false, cancellationToken);
 
         if (candidateFaces.Count == 0) return [];
-        var candidateFaceDict = candidateFaces.ToDictionary(static f => f.Id);
-        var matchedFaceIds = candidateFaceDict.Keys.ToArray();
+        // A linked neighbour may have thousands of detections. Only transfer the best
+        // visible evidence per face, even when a batch shares many of the same neighbours.
+        var matchedFaceIds = candidateFaces.Select(static f => (long)f.Id).ToArray();
+        var bestDetectionsByFaceId = await db.Set<Detection>().AsNoTracking()
+            .Where(d => d.RefKind == "face" && d.RefId.HasValue && matchedFaceIds.Contains(d.RefId.Value))
+            .GroupBy(d => d.RefId!.Value)
+            .Select(g => g.OrderByDescending(d => d.Score).ThenByDescending(d => d.UpdatedAt).ThenBy(d => d.Id).First())
+            .ToDictionaryAsync(d => (int)d.RefId!.Value, cancellationToken);
 
-        var detections = await detectionRepository.FindAsync(new DetectionFilter
+        if (remoteIdsByPerformerId is not null)
         {
-            RefKind = "face",
-            RefIds = matchedFaceIds.Select(static id => (long)id).ToArray(),
-        }, cancellationToken);
-
-        var bestDetectionsByFaceId = detections
-            .GroupBy(static d => (int)d.RefId!.Value)
-            .ToDictionary(static g => g.Key, static g => g.OrderByDescending(static d => d.Score).ThenByDescending(static d => d.UpdatedAt).First());
-
-        var suggestionInputs = rawMatches
-            .Where(match => candidateFaceDict.ContainsKey(match.FaceId))
-            .Select(match =>
+            foreach (var performer in candidateFaces.Select(static c => c.Performer))
             {
-                var candidate = candidateFaceDict[match.FaceId];
-                return new CandidateFaceMatch(
-                    candidate.Id, candidate.PerformerId!.Value,
-                    candidate.Performer?.Name ?? $"Performer #{candidate.PerformerId.Value}",
-                    candidate.Performer?.UpdatedAt,
-                    !string.IsNullOrWhiteSpace(candidate.Performer?.ImageBlobId),
-                    candidate.Performer?.RemoteIds.Count == 0,
-                    candidate.UpdatedAt,
-                    !string.IsNullOrWhiteSpace(candidate.CoverBlobId),
-                    match.Similarity,
-                    bestDetectionsByFaceId.GetValueOrDefault(candidate.Id));
-            })
+                if (performer is not null && string.IsNullOrWhiteSpace(performer.ImageBlobId) && performer.RemoteIds.Count > 0)
+                    remoteIdsByPerformerId.TryAdd(performer.Id, [.. performer.RemoteIds]);
+            }
+        }
+
+        return candidateFaces.ToDictionary(static c => c.Id, candidate => new CandidateFaceMatch(
+            candidate.Id, candidate.PerformerId!.Value,
+            candidate.Performer?.Name ?? $"Performer #{candidate.PerformerId.Value}",
+            candidate.Performer?.UpdatedAt,
+            !string.IsNullOrWhiteSpace(candidate.Performer?.ImageBlobId),
+            candidate.Performer?.RemoteIds.Count == 0,
+            candidate.UpdatedAt,
+            !string.IsNullOrWhiteSpace(candidate.CoverBlobId),
+            0f, bestDetectionsByFaceId.GetValueOrDefault(candidate.Id)));
+    }
+
+    private static IReadOnlyList<FaceSuggestionDto> BuildLocalSuggestions(
+        IReadOnlyList<RawFaceMatch> rawMatches, Dictionary<int, CandidateFaceMatch> candidates)
+    {
+        var suggestionInputs = rawMatches.Where(match => candidates.ContainsKey(match.FaceId))
+            .Select(match => candidates[match.FaceId] with { Similarity = match.Similarity })
             .ToArray();
 
         if (suggestionInputs.Length == 0) return [];
@@ -470,10 +626,62 @@ internal sealed class AiFaceSuggester(
             .Take(maxResults).ToList();
     }
 
+    // A local performer without an image of its own is shown with the reference photo of the same person: the
+    // reference-pack identity whose site id the performer carries. A reference match that resolved to the
+    // performer already carries that photo and its profile link; keep them when a local match outranks it.
+    private async Task<IReadOnlyDictionary<int, IReadOnlyList<FaceSuggestionDto>>> FillMissingPerformerImagesAsync(
+        IReadOnlyDictionary<int, IReadOnlyList<FaceSuggestionDto>> results,
+        IReadOnlyDictionary<int, PerformerRemoteId[]> remoteIdsByPerformerId,
+        CancellationToken cancellationToken)
+    {
+        var missing = results.Values.SelectMany(static list => list)
+            .Where(s => s.CoverImageUrl is null && ResolveLocalPerformerId(s) is int id && remoteIdsByPerformerId.ContainsKey(id))
+            .Select(static s => ResolveLocalPerformerId(s)!.Value)
+            .ToHashSet();
+        if (missing.Count == 0)
+            return results;
+
+        var packs = await referencePackStore.GetActivePacksAsync(cancellationToken);
+        var photos = new Dictionary<int, (string ImageUrl, string? ProfileUrl)>();
+        foreach (var performerId in missing)
+        {
+            foreach (var remote in remoteIdsByPerformerId[performerId])
+            {
+                var pack = packs.FirstOrDefault(p => string.Equals(p.Manifest.SourceEndpoint, remote.Endpoint, StringComparison.OrdinalIgnoreCase)
+                    && p.FindIdentity(remote.RemoteId)?.ImageUrl is not null);
+                if (pack?.FindIdentity(remote.RemoteId) is { ImageUrl: { } imageUrl } identity)
+                {
+                    photos[performerId] = (imageUrl, BuildReferenceProfileUrl(pack.Manifest.SourceEndpoint, identity.ExternalId));
+                    break;
+                }
+            }
+        }
+        if (photos.Count == 0)
+            return results;
+
+        return results.ToDictionary(
+            static pair => pair.Key,
+            pair => (IReadOnlyList<FaceSuggestionDto>)pair.Value.Select(s =>
+                s.CoverImageUrl is null && ResolveLocalPerformerId(s) is int id && photos.TryGetValue(id, out var photo)
+                    ? s with { CoverImageUrl = photo.ImageUrl, ExternalUrl = s.ExternalUrl ?? photo.ProfileUrl }
+                    : s).ToList());
+    }
+
     private static List<FaceSuggestionDto> MergeAndRankSuggestions(IEnumerable<FaceSuggestionDto> local, IEnumerable<FaceSuggestionDto> reference)
         => local.Concat(reference)
             .GroupBy(GetSuggestionKey, StringComparer.OrdinalIgnoreCase)
-            .Select(static g => g.OrderByDescending(static s => s.Confidence).ThenByDescending(static s => s.Evidence.Count).ThenBy(static s => s.PerformerName).First())
+            .Select(static g =>
+            {
+                var best = g.OrderByDescending(static s => s.Confidence).ThenByDescending(static s => s.Evidence.Count).ThenBy(static s => s.PerformerName).First();
+                // A local match can outrank the reference match of the same performer; keep the reference
+                // photo and profile link so a performer without an image still shows one.
+                var reference = g.FirstOrDefault(static s => s.ExternalUrl is not null);
+                return reference is null || ReferenceEquals(reference, best) ? best : best with
+                {
+                    CoverImageUrl = best.CoverImageUrl ?? reference.CoverImageUrl,
+                    ExternalUrl = best.ExternalUrl ?? reference.ExternalUrl,
+                };
+            })
             .OrderByDescending(static s => s.Confidence).ThenByDescending(static s => s.Evidence.Count).ThenBy(static s => s.PerformerName)
             .ToList();
 
@@ -500,7 +708,8 @@ internal sealed class AiFaceSuggester(
 
         return suggestion with
         {
-            Confidence = MathF.Min(100f, suggestion.Confidence + boost),
+            // The file evidence is not part of the measured curves, so it may lift a match but never to certainty.
+            Confidence = MathF.Min(99f, suggestion.Confidence + boost),
             Why = $"{suggestion.Why}; also {hostSummary}{fullCoverageSummary}{soleSummary}",
         };
     }
@@ -567,10 +776,10 @@ internal sealed class AiFaceSuggester(
         var meanSimilarity = ordered.Take(Math.Min(3, ordered.Length)).Average(static m => m.Similarity);
         var confidence = ComputeReferenceConfidence(topSimilarity, meanSimilarity, ordered.Length);
         // Independent packs from different sites agreeing on the same performer is the strongest signal
-        // available, so boost when more than one pack corroborates.
+        // available, so boost when more than one pack corroborates. The measured curve already includes it.
         if (supportingPackCount > 1)
             confidence = MathF.Min(100f, confidence + MathF.Min(12f, (supportingPackCount - 1) * 8f));
-        confidence = MathF.Round(confidence, 1);
+        confidence = Calibrate(confidence, ReferenceCalibration);
 
         var photoSummary = ordered.Length == 1 ? "1 reference photo" : $"{ordered.Length} reference photos";
         var sourceDisplay = BuildSourceDisplay(manifest.SourceEndpoint);
@@ -593,17 +802,57 @@ internal sealed class AiFaceSuggester(
             ReferenceExternalId: identity.ExternalId);
     }
 
+    // The confidence shown is the share of suggestions at that score that were right, measured on a real
+    // library. The raw scores below rank well but were on different scales per source: a local match scoring 51
+    // was right 98% of the time and one scoring 45 only 47%, while a reference match was right about 80% of the
+    // time anywhere from 49 to 62. Each raw score is mapped through its source's measured curve.
+    //
+    // Local: half of each performer's faces linked, the other half and every face of a never-linked performer
+    // queried (534 + 1,182 faces; any suggestion for the latter is wrong). Reference: the three packs against every
+    // labelled face; a suggestion counted as right only when its StashDB/FansDB id is one the performer has, so
+    // faces of performers with no id count every suggestion as wrong. That understates the curve rather than
+    // overstating it. The curves never reach 100: nothing measured was certain.
+    internal static readonly (float Raw, float Right)[] LocalCalibration =
+    [
+        (30f, 1f), (35f, 3f), (38f, 6f), (39f, 10f), (40f, 15f), (42f, 30f), (43.5f, 46f), (45.5f, 82f),
+        (47f, 87f), (49.5f, 97f), (54f, 98.6f), (100f, 99f),
+    ];
+
+    internal static readonly (float Raw, float Right)[] ReferenceCalibration =
+    [
+        (35f, 10f), (40f, 40f), (42f, 52f), (45f, 72f), (50f, 78f), (55f, 81f), (63f, 82f), (67f, 84f),
+        (70f, 89f), (72f, 92f), (75f, 95f), (82f, 97f), (100f, 98f),
+    ];
+
+    internal static float Calibrate(float raw, (float Raw, float Right)[] curve)
+    {
+        if (raw <= curve[0].Raw)
+            return MathF.Round(curve[0].Right * Math.Max(0f, raw) / curve[0].Raw, 1);
+        for (var index = 1; index < curve.Length; index++)
+        {
+            if (raw <= curve[index].Raw)
+            {
+                var (lowRaw, lowRight) = curve[index - 1];
+                var (highRaw, highRight) = curve[index];
+                return MathF.Round(lowRight + ((raw - lowRaw) / (highRaw - lowRaw) * (highRight - lowRight)), 1);
+            }
+        }
+
+        return curve[^1].Right;
+    }
+
     private static float ComputeConfidence(float topSimilarity, double meanSimilarity, int uniqueFaceCount, int observationCount)
     {
         var faceCountWeight = Math.Min(1.0, uniqueFaceCount / 3.0);
         var observationWeight = Math.Min(1.0, observationCount / 6.0);
-        return MathF.Round(Math.Clamp((topSimilarity * 0.5f) + ((float)meanSimilarity * 0.35f) + ((float)faceCountWeight * 0.1f) + ((float)observationWeight * 0.05f), 0f, 1f) * 100f, 1);
+        var raw = Math.Clamp((topSimilarity * 0.5f) + ((float)meanSimilarity * 0.35f) + ((float)faceCountWeight * 0.1f) + ((float)observationWeight * 0.05f), 0f, 1f) * 100f;
+        return Calibrate(raw, LocalCalibration);
     }
 
     private static float ComputeReferenceConfidence(float topSimilarity, double meanSimilarity, int observationCount)
     {
         var observationWeight = Math.Min(1.0, observationCount / 4.0);
-        return MathF.Round(Math.Clamp((topSimilarity * 0.65f) + ((float)meanSimilarity * 0.3f) + ((float)observationWeight * 0.05f), 0f, 1f) * 100f, 1);
+        return Math.Clamp((topSimilarity * 0.65f) + ((float)meanSimilarity * 0.3f) + ((float)observationWeight * 0.05f), 0f, 1f) * 100f;
     }
 
     private static string BuildWhy(int uniqueFaceCount, int observationCount, float topSimilarity, double meanSimilarity)
@@ -644,7 +893,22 @@ internal sealed class AiFaceSuggester(
     private static string? BuildFaceCoverUrl(int faceId, DateTime? updatedAt, bool hasCoverImage)
         => hasCoverImage && updatedAt.HasValue ? $"/api/faces/{faceId}/image?max=640&v={Uri.EscapeDataString(updatedAt.Value.ToString("o"))}" : null;
 
-    private static IEnumerable<RawReferenceMatch> FindNearestReferenceMatches(float[] sourceVector, SaieReferencePack pack, int candidateCount)
+    // A replacement archive gets a different immutable pack instance, even with the same pack ID.
+    // Only cache raw hits. Rejections, performer resolution and conflict ranking stay request-specific.
+    private static readonly ConditionalWeakTable<SaieReferencePack, MemoryCache> ReferenceNeighbors = new();
+
+    internal static IReadOnlyList<RawReferenceMatch> FindNearestReferenceMatches(float[] sourceVector, SaieReferencePack pack, int candidateCount)
+    {
+        var cache = ReferenceNeighbors.GetValue(pack, static _ => new MemoryCache(new MemoryCacheOptions { SizeLimit = 8192 }));
+        var hash = Convert.ToHexString(SHA256.HashData(MemoryMarshal.AsBytes(sourceVector.AsSpan())));
+        return cache.GetOrCreate((hash, candidateCount), entry =>
+        {
+            entry.Size = 1;
+            return ScanReferencePack(sourceVector, pack, candidateCount);
+        })!;
+    }
+
+    private static IReadOnlyList<RawReferenceMatch> ScanReferencePack(float[] sourceVector, SaieReferencePack pack, int candidateCount)
     {
         if (candidateCount <= 0) return [];
         var sourceNorm = SaieReferencePack.Norm(sourceVector);
@@ -654,9 +918,9 @@ internal sealed class AiFaceSuggester(
         {
             var similarity = pack.CosineSimilarityTo(ordinal, sourceVector, sourceNorm);
             if (similarity <= 0f) continue;
+            if (best.Count == candidateCount && similarity <= best[0].Similarity) continue;
             var match = new RawReferenceMatch(pack.Identities[ordinal], similarity);
             if (best.Count < candidateCount) { best.Add(match); best.Sort(static (l, r) => l.Similarity.CompareTo(r.Similarity)); continue; }
-            if (similarity <= best[0].Similarity) continue;
             best[0] = match;
             best.Sort(static (l, r) => l.Similarity.CompareTo(r.Similarity));
         }
@@ -668,7 +932,7 @@ internal sealed class AiFaceSuggester(
     private sealed record ReferenceScoreQuery(int FaceId, int PackIndex, SaieReferencePack Pack, float[] SourceVector);
 
     private sealed record RawFaceMatch(int FaceId, float Similarity);
-    private sealed record RawReferenceMatch(SaieReferenceIdentity Identity, float Similarity, int PackIndex = 0, SaieReferencePack? Pack = null);
+    internal sealed record RawReferenceMatch(SaieReferenceIdentity Identity, float Similarity, int PackIndex = 0, SaieReferencePack? Pack = null);
     private sealed record CandidateFaceMatch(int FaceId, int PerformerId, string PerformerName, DateTime? PerformerUpdatedAt, bool PerformerHasImage, bool PerformerIsLocalOnly, DateTime? FaceUpdatedAt, bool FaceHasCoverImage, float Similarity, Detection? Detection);
     private sealed record HostPerformerEvidence(int PerformerId, string PerformerName, DateTime? PerformerUpdatedAt, bool PerformerHasImage, bool PerformerIsLocalOnly, string HostKey);
 }

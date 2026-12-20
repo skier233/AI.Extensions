@@ -1,5 +1,7 @@
 # Face UX Follow-up Tracker
 
+> This document records earlier design work. For the current rules and procedures, see the [AI.Faces technical reference](ai-faces-reference.md).
+
 Created: 2026-05-03
 
 ## Scope
