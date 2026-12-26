@@ -107,6 +107,98 @@ public sealed class AiFaceNotPresentServiceTests
         Assert.False(result.HostHadFace);
     }
 
+    [Fact]
+    public async Task MarkNotPresent_CreatesAnUnlinkedFaceWhenTheBestMatchHasTheSourcePerformer()
+    {
+        var (result, _, _, target) = await MarkOnlyOccurrenceAsync(sourceLinked: true, weakerMatch: false);
+
+        Assert.True(result.CreatedNewFace);
+        Assert.False(result.MergedIntoTarget);
+        Assert.True(result.SourceFaceEmptied);
+        Assert.Null(target.PerformerId);
+    }
+
+    [Fact]
+    public async Task MarkNotPresent_UsesAWeakerMatchWhenTheBestMatchHasTheSourcePerformer()
+    {
+        var (result, _, weakerId, _) = await MarkOnlyOccurrenceAsync(sourceLinked: true, weakerMatch: true);
+
+        Assert.True(result.MergedIntoTarget);
+        Assert.Equal(weakerId, result.TargetFaceId);
+    }
+
+    [Fact]
+    public async Task MarkNotPresent_KeepsTheBestMatchWhenTheSourceIsUnlinked()
+    {
+        var (result, samePerformerId, _, _) = await MarkOnlyOccurrenceAsync(sourceLinked: false, weakerMatch: true);
+
+        Assert.True(result.MergedIntoTarget);
+        Assert.Equal(samePerformerId, result.TargetFaceId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MarkNotPresent_KeepsALaterRunFromAttachingThePerformersOtherFace(bool otherFaceIsOnHost)
+    {
+        // The next run would match the moved samples to the performer's other face. A face that is already on
+        // the video was not part of the user's decision, so it stays allowed there.
+        var extensionStore = new TestExtensionStore();
+        await MarkOnlyOccurrenceAsync(sourceLinked: true, weakerMatch: false, extensionStore, otherFaceIsOnHost);
+
+        var suppressionStore = new AiFacePresenceSuppressionStore();
+        suppressionStore.Attach(extensionStore);
+        var suppressed = await suppressionStore.GetSuppressedFaceKeysAsync("video", 101);
+        Assert.Contains("face-0001", suppressed);
+        Assert.Equal(!otherFaceIsOnHost, suppressed.Contains("face-0002"));
+    }
+
+    // A face whose only occurrence is someone else, beside a closer face of the same performer. Cove sends
+    // a separation here when it would leave the source face empty.
+    private static async Task<(AiFaceNotPresentResult Result, int SamePerformerId, int? WeakerId, Face Target)> MarkOnlyOccurrenceAsync(
+        bool sourceLinked, bool weakerMatch, TestExtensionStore? extensionStore = null, bool otherFaceIsOnHost = false)
+    {
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        await using var provider = CreateProvider(extensionStore ?? new TestExtensionStore());
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        var jane = new Performer { Name = "Jane" };
+        db.Performers.Add(jane);
+        await db.SaveChangesAsync();
+
+        var source = new Face { PrimarySourceKey = "face-0001", PerformerId = sourceLinked ? jane.Id : null };
+        var samePerformer = new Face { PrimarySourceKey = "face-0002", PerformerId = jane.Id };
+        var weaker = weakerMatch ? new Face { PrimarySourceKey = "face-0003" } : null;
+        db.Faces.AddRange(source, samePerformer);
+        if (weaker is not null)
+        {
+            db.Faces.Add(weaker);
+        }
+
+        await db.SaveChangesAsync();
+        AddOccurrence(db, source.Id, hostId: 101, runId: "run-101", vector: [0f, 1f]);
+        AddOccurrence(db, samePerformer.Id, hostId: 102, runId: "run-102", vector: [0.1f, 0.995f]);
+        if (otherFaceIsOnHost)
+        {
+            AddOccurrence(db, samePerformer.Id, hostId: 101, runId: "run-101", vector: [0.1f, 0.995f]);
+        }
+
+        if (weaker is not null)
+        {
+            AddOccurrence(db, weaker.Id, hostId: 103, runId: "run-103", vector: [0.6f, 0.8f]);
+        }
+
+        await db.SaveChangesAsync();
+        var service = new AiFaceNotPresentService(
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            provider.GetRequiredService<AiFacePresenceSuppressionStore>());
+
+        var result = await service.MarkNotPresentAsync(source.Id, "video", 101);
+
+        var target = await db.Faces.AsNoTracking().SingleAsync(face => face.Id == result.TargetFaceId);
+        return (result, samePerformer.Id, weaker?.Id, target);
+    }
+
     private static void AddOccurrence(CoveContext db, int faceId, int hostId, string runId, IReadOnlyList<float> vector)
     {
         db.FaceAppearances.Add(new FaceAppearance

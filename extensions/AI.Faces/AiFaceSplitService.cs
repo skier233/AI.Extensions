@@ -72,7 +72,6 @@ internal sealed class AiFaceSplitService(
 {
     private const string FaceSourceKey = "ext:ai.faces";
     private const string TrackKeyMetadataKey = "trackKey";
-    private const int TargetCandidateK = 20;
 
     public async Task<AiFaceSplitResult> SplitAsync(
         int faceId,
@@ -192,8 +191,8 @@ internal sealed class AiFaceSplitService(
         var retainedCentroid = Centroid(retainedEmbeddings.Select(static embedding => embedding.Vector.ToArray()).ToArray());
 
         var sourceFaceKey = face.PrimarySourceKey;
-        var existingTarget = await FindMatchingTargetFaceAsync(
-            faceRepo, embeddingService, faceId, movingCentroid, settings, ct);
+        var (existingTarget, samePerformerFaces) = await AiFaceMoveTargetFinder.FindAsync(
+            faceRepo, embeddingService, face, movingCentroid, settings, ct);
 
         // The identity graph moves first: it both mints the face key a brand-new target will carry (under
         // the store's own gate, so the ordinal cannot race another run) and rehomes the wrong person's
@@ -280,10 +279,15 @@ internal sealed class AiFaceSplitService(
             await suggestionMaintenance.InvalidateAsync([faceId, target.Id], ct);
         }
 
-        if (AiFaceIdentityExclusionPair.TryCreate(sourceFaceKey, targetFaceKey) is { } exclusion)
-        {
-            await exclusionStore.AddAsync([exclusion], ct);
-        }
+        // The performer's other faces that matched are alike enough for the next analysis run to merge the
+        // target with them, which would give the moved tracks back to the performer. Keep those apart too.
+        await exclusionStore.AddAsync(
+            samePerformerFaces
+                .Select(static other => other.PrimarySourceKey)
+                .Prepend(sourceFaceKey)
+                .Select(faceKey => AiFaceIdentityExclusionPair.TryCreate(faceKey, targetFaceKey))
+                .OfType<AiFaceIdentityExclusionPair>(),
+            ct);
 
         return new AiFaceSplitResult(
             FaceFound: true,
@@ -525,71 +529,6 @@ internal sealed class AiFaceSplitService(
         }
 
         return scores.Count == 0 ? double.NegativeInfinity : scores.Average();
-    }
-
-    /// <summary>
-    /// An existing face that clearly matches the split-off tracks, if there is one — the split-off person
-    /// usually already has a face of their own from another video. Null means a new face is needed.
-    /// </summary>
-    private static async Task<Face?> FindMatchingTargetFaceAsync(
-        IFaceRepository faceRepo,
-        IEmbeddingService embeddingService,
-        int sourceFaceId,
-        float[] movingCentroid,
-        AiFacesSettings settings,
-        CancellationToken ct)
-    {
-        if (movingCentroid.Length > 0)
-        {
-            var matches = await embeddingService.KnnAsync(
-                new Vector(movingCentroid),
-                k: TargetCandidateK,
-                new EmbeddingSearchOptions
-                {
-                    HostType = EmbeddingHostType.Face,
-                    SourceKey = FaceSourceKey,
-                    Modality = EmbeddingModality.Face,
-                },
-                ct);
-
-            var bestSimilarityByFaceId = new Dictionary<int, double>();
-            foreach (var match in matches)
-            {
-                if (match.Embedding.HostId == sourceFaceId)
-                {
-                    continue;
-                }
-
-                var similarity = 1.0 - match.Distance;
-                if (!bestSimilarityByFaceId.TryGetValue(match.Embedding.HostId, out var existing) || similarity > existing)
-                {
-                    bestSimilarityByFaceId[match.Embedding.HostId] = similarity;
-                }
-            }
-
-            var rankedFaceIds = bestSimilarityByFaceId
-                .Where(pair => pair.Value >= settings.ConsolidationSimilarityThreshold)
-                .OrderByDescending(pair => pair.Value)
-                .Select(pair => pair.Key)
-                .ToArray();
-            if (rankedFaceIds.Length > 0)
-            {
-                var candidates = await faceRepo.FindFacesAsync(
-                    new FaceFilter { Ids = rankedFaceIds, IsMerged = false, Ignored = false },
-                    tracking: true,
-                    ct);
-                var candidateById = candidates.ToDictionary(static candidate => candidate.Id);
-                foreach (var candidateId in rankedFaceIds)
-                {
-                    if (candidateById.TryGetValue(candidateId, out var candidate))
-                    {
-                        return candidate;
-                    }
-                }
-            }
-        }
-
-        return null;
     }
 
     /// <summary>
