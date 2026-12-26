@@ -7,10 +7,10 @@ namespace AI.Faces;
 
 /// <summary>
 /// Where appearances taken off a face should go. A null <see cref="Target"/> means they need a new face.
-/// <see cref="PassedOverFaceKeys"/> names the faces that matched at least as well but belong to the
-/// performer the appearances are being taken away from.
+/// <see cref="SamePerformerFaces"/> are the faces that matched too but belong to the performer the
+/// appearances are being taken away from. A later run could give the appearances back to one of them.
 /// </summary>
-internal sealed record AiFaceMoveTarget(Face? Target, IReadOnlyList<string> PassedOverFaceKeys)
+internal sealed record AiFaceMoveTarget(Face? Target, IReadOnlyList<Face> SamePerformerFaces)
 {
     public static readonly AiFaceMoveTarget None = new(null, []);
 }
@@ -101,25 +101,14 @@ internal static class AiFaceMoveTargetFinder
             tracking: true,
             ct);
         var candidateById = candidates.ToDictionary(static candidate => candidate.Id);
-        var passedOverFaceKeys = new List<string>();
-        foreach (var candidateId in rankedFaceIds)
+        var ranked = rankedFaceIds.Where(candidateById.ContainsKey).Select(id => candidateById[id]).ToArray();
+        if (source.PerformerId is null)
         {
-            if (!candidateById.TryGetValue(candidateId, out var candidate))
-            {
-                continue;
-            }
-
-            if (source.PerformerId is null || candidate.PerformerId != source.PerformerId)
-            {
-                return new AiFaceMoveTarget(candidate, passedOverFaceKeys);
-            }
-
-            if (!string.IsNullOrWhiteSpace(candidate.PrimarySourceKey))
-            {
-                passedOverFaceKeys.Add(candidate.PrimarySourceKey);
-            }
+            return new AiFaceMoveTarget(ranked.FirstOrDefault(), []);
         }
 
-        return new AiFaceMoveTarget(null, passedOverFaceKeys);
+        return new AiFaceMoveTarget(
+            ranked.FirstOrDefault(face => face.PerformerId != source.PerformerId),
+            ranked.Where(face => face.PerformerId == source.PerformerId).ToArray());
     }
 }

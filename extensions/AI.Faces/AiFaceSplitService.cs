@@ -191,7 +191,7 @@ internal sealed class AiFaceSplitService(
         var retainedCentroid = Centroid(retainedEmbeddings.Select(static embedding => embedding.Vector.ToArray()).ToArray());
 
         var sourceFaceKey = face.PrimarySourceKey;
-        var (existingTarget, passedOverFaceKeys) = await AiFaceMoveTargetFinder.FindAsync(
+        var (existingTarget, samePerformerFaces) = await AiFaceMoveTargetFinder.FindAsync(
             faceRepo, embeddingService, face, movingCentroid, settings, ct);
 
         // The identity graph moves first: it both mints the face key a brand-new target will carry (under
@@ -282,7 +282,8 @@ internal sealed class AiFaceSplitService(
         // The performer's other faces that matched are alike enough for the next analysis run to merge the
         // target with them, which would give the moved tracks back to the performer. Keep those apart too.
         await exclusionStore.AddAsync(
-            passedOverFaceKeys
+            samePerformerFaces
+                .Select(static other => other.PrimarySourceKey)
                 .Prepend(sourceFaceKey)
                 .Select(faceKey => AiFaceIdentityExclusionPair.TryCreate(faceKey, targetFaceKey))
                 .OfType<AiFaceIdentityExclusionPair>(),

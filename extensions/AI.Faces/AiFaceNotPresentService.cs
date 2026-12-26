@@ -142,7 +142,7 @@ internal sealed class AiFaceNotPresentService(
             .ToList());
 
         // Re-home the split-off occurrences: fold them into an existing face that matches, or a new face.
-        var (target, createdNew, mergedIntoTarget) = await ResolveTargetFaceAsync(
+        var (target, createdNew, mergedIntoTarget, samePerformerFaces) = await ResolveTargetFaceAsync(
             faceRepo, embeddingService, face, removeCentroid, settings, ct);
 
         var movedAppearanceCount = await faceRepo.ReassignAppearancesByRunAsync(FaceSourceKey, faceId, removeRunIds, target.Id, ct);
@@ -196,6 +196,24 @@ internal sealed class AiFaceNotPresentService(
                 ct);
         }
 
+        // The performer's other matching faces would attract the same samples on the next run. Suppress them
+        // too, except on a host where they already appear: the user did not reject those appearances.
+        if (samePerformerFaces.Count > 0)
+        {
+            var otherAppearances = await faceRepo.FindAppearancesAsync(
+                new FaceAppearanceFilter { FaceIds = samePerformerFaces.Select(static other => other.Id).ToArray() }, ct);
+            var alreadyThere = otherAppearances
+                .Select(static a => (a.FaceId, Host: new HostRef(a.HostType == FaceAppearanceHostType.Video ? "video" : "image", a.HostId)))
+                .ToHashSet();
+            await suppressionStore.AddAsync(
+                samePerformerFaces
+                    .Where(static other => !string.IsNullOrWhiteSpace(other.PrimarySourceKey))
+                    .SelectMany(other => removeHosts
+                        .Where(host => !alreadyThere.Contains((other.Id, host)))
+                        .Select(host => new AiFacePresenceSuppression(other.PrimarySourceKey!, host.Type, host.Id))),
+                ct);
+        }
+
         return new AiFaceNotPresentResult(
             FaceFound: true,
             HostHadFace: true,
@@ -206,7 +224,7 @@ internal sealed class AiFaceNotPresentService(
             SourceFaceEmptied: sourceEmptied);
     }
 
-    private static async Task<(Face Target, bool CreatedNew, bool MergedIntoExisting)> ResolveTargetFaceAsync(
+    private static async Task<(Face Target, bool CreatedNew, bool MergedIntoExisting, IReadOnlyList<Face> SamePerformerFaces)> ResolveTargetFaceAsync(
         IFaceRepository faceRepo,
         IEmbeddingService embeddingService,
         Face source,
@@ -217,13 +235,13 @@ internal sealed class AiFaceNotPresentService(
         var match = await AiFaceMoveTargetFinder.FindAsync(faceRepo, embeddingService, source, removeCentroid, settings, ct);
         if (match.Target is not null)
         {
-            return (match.Target, false, true);
+            return (match.Target, false, true, match.SamePerformerFaces);
         }
 
         var created = new Face { PrimarySourceKey = $"face-split-{Guid.NewGuid():N}" };
         faceRepo.AddFace(created);
         await faceRepo.SaveChangesAsync(ct);
-        return (created, true, false);
+        return (created, true, false, match.SamePerformerFaces);
     }
 
     private static float[] Centroid(IReadOnlyList<float[]> vectors)

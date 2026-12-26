@@ -459,6 +459,7 @@ public sealed class AiFaceSplitServiceTests
 
         var result = await SplitWrongTrackAsync(provider, faces.SourceId);
 
+        Assert.True(result.CreatedNewFace);
         var snapshot = await identityStore.LoadAsync();
         var exclusions = await provider.GetRequiredService<AiFaceIdentityExclusionStore>().LoadAsync();
         var links = AiFaceLinkedPerformers.FromLinks([new("face-0001", faces.PerformerId), new("face-0002", faces.PerformerId)]);
@@ -472,6 +473,28 @@ public sealed class AiFaceSplitServiceTests
         Assert.DoesNotContain(result.TargetFaceKey!, report.MergedFaceKeyMap.Keys);
         Assert.DoesNotContain(result.TargetFaceKey!, report.MergedFaceKeyMap.Values);
         Assert.Contains(snapshot.Identities, identity => identity.FaceKey == result.TargetFaceKey);
+    }
+
+    [Fact]
+    public async Task Split_KeepsAChosenFaceApartFromThePerformersWeakerMatches()
+    {
+        // The unlinked face matches best, but the performer's other face matches too. The moved anchor makes
+        // the chosen face resemble that one, so a later run must not merge them.
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        await using var provider = CreateProvider(new TestExtensionStore(), new InMemoryFaceIdentityStore(LinkedPerformerSnapshot()));
+        var faces = await SeedLinkedPerformerAsync(provider, sourceLinked: true, weakerMatch: true);
+        await using (var scope = provider.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+            AddTrack(db, faces.WeakerId!.Value, 104, "run-104", "track", [0f, 0f, 1f]);
+            await db.SaveChangesAsync();
+        }
+
+        var result = await SplitWrongTrackAsync(provider, faces.SourceId);
+
+        Assert.Equal(faces.WeakerId, result.TargetFaceId);
+        var exclusions = await provider.GetRequiredService<AiFaceIdentityExclusionStore>().LoadAsync();
+        Assert.True(exclusions.Excludes("face-0003", "face-0002"));
     }
 
     private sealed record LinkedPerformerFaces(int PerformerId, int SourceId, int SamePerformerId, int? WeakerId);

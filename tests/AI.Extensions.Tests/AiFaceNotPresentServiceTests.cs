@@ -136,13 +136,30 @@ public sealed class AiFaceNotPresentServiceTests
         Assert.Equal(samePerformerId, result.TargetFaceId);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MarkNotPresent_KeepsALaterRunFromAttachingThePerformersOtherFace(bool otherFaceIsOnHost)
+    {
+        // The next run would match the moved samples to the performer's other face. A face that is already on
+        // the video was not part of the user's decision, so it stays allowed there.
+        var extensionStore = new TestExtensionStore();
+        await MarkOnlyOccurrenceAsync(sourceLinked: true, weakerMatch: false, extensionStore, otherFaceIsOnHost);
+
+        var suppressionStore = new AiFacePresenceSuppressionStore();
+        suppressionStore.Attach(extensionStore);
+        var suppressed = await suppressionStore.GetSuppressedFaceKeysAsync("video", 101);
+        Assert.Contains("face-0001", suppressed);
+        Assert.Equal(!otherFaceIsOnHost, suppressed.Contains("face-0002"));
+    }
+
     // A face whose only occurrence is someone else, beside a closer face of the same performer. Cove sends
     // a separation here when it would leave the source face empty.
     private static async Task<(AiFaceNotPresentResult Result, int SamePerformerId, int? WeakerId, Face Target)> MarkOnlyOccurrenceAsync(
-        bool sourceLinked, bool weakerMatch)
+        bool sourceLinked, bool weakerMatch, TestExtensionStore? extensionStore = null, bool otherFaceIsOnHost = false)
     {
         AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
-        await using var provider = CreateProvider(new TestExtensionStore());
+        await using var provider = CreateProvider(extensionStore ?? new TestExtensionStore());
         await using var scope = provider.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
         var jane = new Performer { Name = "Jane" };
@@ -161,6 +178,11 @@ public sealed class AiFaceNotPresentServiceTests
         await db.SaveChangesAsync();
         AddOccurrence(db, source.Id, hostId: 101, runId: "run-101", vector: [0f, 1f]);
         AddOccurrence(db, samePerformer.Id, hostId: 102, runId: "run-102", vector: [0.1f, 0.995f]);
+        if (otherFaceIsOnHost)
+        {
+            AddOccurrence(db, samePerformer.Id, hostId: 101, runId: "run-101", vector: [0.1f, 0.995f]);
+        }
+
         if (weaker is not null)
         {
             AddOccurrence(db, weaker.Id, hostId: 103, runId: "run-103", vector: [0.6f, 0.8f]);
