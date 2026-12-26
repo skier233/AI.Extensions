@@ -3,8 +3,6 @@ using Cove.Core.Interfaces;
 
 using Microsoft.Extensions.DependencyInjection;
 
-using Pgvector;
-
 namespace AI.Faces;
 
 internal sealed record AiFaceNotPresentResult(
@@ -145,7 +143,7 @@ internal sealed class AiFaceNotPresentService(
 
         // Re-home the split-off occurrences: fold them into an existing face that matches, or a new face.
         var (target, createdNew, mergedIntoTarget) = await ResolveTargetFaceAsync(
-            faceRepo, embeddingService, faceId, removeCentroid, settings, ct);
+            faceRepo, embeddingService, face, removeCentroid, settings, ct);
 
         var movedAppearanceCount = await faceRepo.ReassignAppearancesByRunAsync(FaceSourceKey, faceId, removeRunIds, target.Id, ct);
         await detectionRepo.ReassignRefByRunAsync(FaceSourceKey, "face", faceId, removeRunIds, target.Id, ct);
@@ -211,59 +209,15 @@ internal sealed class AiFaceNotPresentService(
     private static async Task<(Face Target, bool CreatedNew, bool MergedIntoExisting)> ResolveTargetFaceAsync(
         IFaceRepository faceRepo,
         IEmbeddingService embeddingService,
-        int sourceFaceId,
+        Face source,
         float[] removeCentroid,
         AiFacesSettings settings,
         CancellationToken ct)
     {
-        if (removeCentroid.Length > 0)
+        var match = await AiFaceMoveTargetFinder.FindAsync(faceRepo, embeddingService, source, removeCentroid, settings, ct);
+        if (match.Target is not null)
         {
-            var matches = await embeddingService.KnnAsync(
-                new Vector(removeCentroid),
-                k: 20,
-                new EmbeddingSearchOptions
-                {
-                    HostType = EmbeddingHostType.Face,
-                    SourceKey = FaceSourceKey,
-                    Modality = EmbeddingModality.Face,
-                },
-                ct);
-
-            var bestSimByFaceId = new Dictionary<int, double>();
-            foreach (var match in matches)
-            {
-                if (match.Embedding.HostId == sourceFaceId)
-                {
-                    continue;
-                }
-
-                var similarity = 1.0 - match.Distance;
-                if (!bestSimByFaceId.TryGetValue(match.Embedding.HostId, out var existing) || similarity > existing)
-                {
-                    bestSimByFaceId[match.Embedding.HostId] = similarity;
-                }
-            }
-
-            var rankedFaceIds = bestSimByFaceId
-                .Where(pair => pair.Value >= settings.ConsolidationSimilarityThreshold)
-                .OrderByDescending(pair => pair.Value)
-                .Select(pair => pair.Key)
-                .ToArray();
-            if (rankedFaceIds.Length > 0)
-            {
-                var candidates = await faceRepo.FindFacesAsync(
-                    new FaceFilter { Ids = rankedFaceIds, IsMerged = false, Ignored = false },
-                    tracking: true,
-                    ct);
-                var candidateById = candidates.ToDictionary(candidate => candidate.Id);
-                foreach (var candidateId in rankedFaceIds)
-                {
-                    if (candidateById.TryGetValue(candidateId, out var candidate))
-                    {
-                        return (candidate, false, true);
-                    }
-                }
-            }
+            return (match.Target, false, true);
         }
 
         var created = new Face { PrimarySourceKey = $"face-split-{Guid.NewGuid():N}" };
