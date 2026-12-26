@@ -64,13 +64,13 @@ internal static class AiFaceMoveTargetFinder
 
             var result = await SelectAsync(faceRepo, source, matches, settings.ConsolidationSimilarityThreshold, ct);
 
-            // The performer's other faces can fill the result too and hide a valid match behind them, so
-            // look further until the matches run out or become too weak.
-            var mayHideMatch = matches.Count >= searchSize
+            // One face's samples can fill the result. They can hide a valid match behind the performer's other
+            // faces, or hide those faces behind the match, so look further until the matches run out or
+            // become too weak.
+            var mayHideFaces = matches.Count >= searchSize
                 && 1.0 - matches[^1].Distance >= settings.ConsolidationSimilarityThreshold;
-            if (result.Target is not null
-                || source.PerformerId is null
-                || !mayHideMatch
+            if (source.PerformerId is null
+                || !mayHideFaces
                 || searchSize >= MaxSearchSize)
             {
                 return result;
