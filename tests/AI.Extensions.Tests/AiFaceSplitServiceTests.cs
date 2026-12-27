@@ -358,6 +358,213 @@ public sealed class AiFaceSplitServiceTests
         Assert.Equal(0, groupByKey["jane-a"]);
     }
 
+    [Fact]
+    public async Task Split_CreatesAnUnlinkedFaceWhenTheBestMatchHasTheSourcePerformer()
+    {
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        var identityStore = new InMemoryFaceIdentityStore(LinkedPerformerSnapshot());
+        await using var provider = CreateProvider(new TestExtensionStore(), identityStore);
+        var faces = await SeedLinkedPerformerAsync(provider, sourceLinked: true);
+
+        var result = await SplitWrongTrackAsync(provider, faces.SourceId);
+
+        Assert.True(result.CreatedNewFace);
+        Assert.False(result.MergedIntoExistingFace);
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        var target = await db.Faces.SingleAsync(face => face.Id == result.TargetFaceId);
+        Assert.Null(target.PerformerId);
+        Assert.Equal(target.Id, (await db.FaceAppearances.SingleAsync(a => a.GroupKey == "wrong")).FaceId);
+    }
+
+    [Fact]
+    public async Task Split_UsesAWeakerMatchWhenTheBestMatchHasTheSourcePerformer()
+    {
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        await using var provider = CreateProvider(new TestExtensionStore(), new InMemoryFaceIdentityStore(LinkedPerformerSnapshot()));
+        var faces = await SeedLinkedPerformerAsync(provider, sourceLinked: true, weakerMatch: true);
+
+        var result = await SplitWrongTrackAsync(provider, faces.SourceId);
+
+        Assert.False(result.CreatedNewFace);
+        Assert.True(result.MergedIntoExistingFace);
+        Assert.Equal(faces.WeakerId, result.TargetFaceId);
+    }
+
+    [Fact]
+    public async Task Split_KeepsTheBestMatchWhenTheSourceIsUnlinked()
+    {
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        await using var provider = CreateProvider(new TestExtensionStore(), new InMemoryFaceIdentityStore(LinkedPerformerSnapshot()));
+        var faces = await SeedLinkedPerformerAsync(provider, sourceLinked: false, weakerMatch: true);
+
+        var result = await SplitWrongTrackAsync(provider, faces.SourceId);
+
+        Assert.True(result.MergedIntoExistingFace);
+        Assert.Equal(faces.SamePerformerId, result.TargetFaceId);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Split_FindsAMatchBehindManyCloserSamplesOfTheSourcePerformer(bool samplesOnSource)
+    {
+        // Either the source face or another face of its performer can have more close samples than one
+        // search returns.
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        await using var provider = CreateProvider(new TestExtensionStore(), new InMemoryFaceIdentityStore(LinkedPerformerSnapshot()));
+        var faces = await SeedLinkedPerformerAsync(provider, sourceLinked: true, weakerMatch: true);
+        await using (var scope = provider.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+            var crowdedFaceId = samplesOnSource ? faces.SourceId : faces.SamePerformerId;
+            for (var index = 0; index < 150; index++)
+            {
+                AddTrack(db, crowdedFaceId, 1000 + index, $"run-crowd-{index}", "crowd", [0f, 0.1f, 0.995f]);
+            }
+
+            await db.SaveChangesAsync();
+        }
+
+        var result = await SplitWrongTrackAsync(provider, faces.SourceId);
+
+        Assert.Equal(faces.WeakerId, result.TargetFaceId);
+    }
+
+    [Fact]
+    public async Task Split_UsesAFaceAnEarlierSplitTookOffTheSource()
+    {
+        // The earlier split recorded that this face is not the source's person. That makes it the likely
+        // home for more samples of the same wrong person, not a face to avoid.
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        await using var provider = CreateProvider(new TestExtensionStore(), new InMemoryFaceIdentityStore(LinkedPerformerSnapshot()));
+        var faces = await SeedLinkedPerformerAsync(provider, sourceLinked: true, weakerMatch: true);
+        await provider.GetRequiredService<AiFaceIdentityExclusionStore>()
+            .AddAsync([new AiFaceIdentityExclusionPair("face-0001", "face-0003")]);
+
+        var result = await SplitWrongTrackAsync(provider, faces.SourceId);
+
+        Assert.Equal(faces.WeakerId, result.TargetFaceId);
+    }
+
+    [Fact]
+    public async Task Split_KeepsALaterRunFromMergingTheNewFaceIntoThePerformer()
+    {
+        // The new face resembles the performer's other face enough to merge with it, so skipping that face
+        // as a destination is not enough: the next run would move the samples there after all.
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        var identityStore = new InMemoryFaceIdentityStore(LinkedPerformerSnapshot());
+        await using var provider = CreateProvider(new TestExtensionStore(), identityStore);
+        var faces = await SeedLinkedPerformerAsync(provider, sourceLinked: true);
+
+        var result = await SplitWrongTrackAsync(provider, faces.SourceId);
+
+        Assert.True(result.CreatedNewFace);
+        var snapshot = await identityStore.LoadAsync();
+        var exclusions = await provider.GetRequiredService<AiFaceIdentityExclusionStore>().LoadAsync();
+        var links = AiFaceLinkedPerformers.FromLinks([new("face-0001", faces.PerformerId), new("face-0002", faces.PerformerId)]);
+        var report = new AiFaceIdentityReconciler().Reconcile(
+            snapshot,
+            referencePack: null,
+            new AiFacesSettings().Normalize(),
+            applyReferenceMatches: false,
+            new AiFaceReconciliationContext(exclusions, CurrentAssetId: null, links) { LinksLowerMergeFloor = false });
+
+        Assert.DoesNotContain(result.TargetFaceKey!, report.MergedFaceKeyMap.Keys);
+        Assert.DoesNotContain(result.TargetFaceKey!, report.MergedFaceKeyMap.Values);
+        Assert.Contains(snapshot.Identities, identity => identity.FaceKey == result.TargetFaceKey);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(150)]
+    public async Task Split_KeepsAChosenFaceApartFromThePerformersWeakerMatches(int chosenFaceSamples)
+    {
+        // The unlinked face matches best, but the performer's other face matches too. The moved anchor makes
+        // the chosen face resemble that one, so a later run must not merge them.
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        await using var provider = CreateProvider(new TestExtensionStore(), new InMemoryFaceIdentityStore(LinkedPerformerSnapshot()));
+        var faces = await SeedLinkedPerformerAsync(provider, sourceLinked: true, weakerMatch: true);
+        await using (var scope = provider.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+            for (var index = 0; index < chosenFaceSamples; index++)
+            {
+                AddTrack(db, faces.WeakerId!.Value, 1000 + index, $"run-chosen-{index}", "track", [0f, 0f, 1f]);
+            }
+
+            await db.SaveChangesAsync();
+        }
+
+        var result = await SplitWrongTrackAsync(provider, faces.SourceId);
+
+        Assert.Equal(faces.WeakerId, result.TargetFaceId);
+        var exclusions = await provider.GetRequiredService<AiFaceIdentityExclusionStore>().LoadAsync();
+        Assert.True(exclusions.Excludes("face-0003", "face-0002"));
+    }
+
+    private sealed record LinkedPerformerFaces(int PerformerId, int SourceId, int SamePerformerId, int? WeakerId);
+
+    // Jane's main face holds one track of someone else. Her second face also holds that other person, so it
+    // is the closest match for the track.
+    private static async Task<LinkedPerformerFaces> SeedLinkedPerformerAsync(
+        ServiceProvider provider, bool sourceLinked, bool weakerMatch = false)
+    {
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        var jane = new Performer { Name = "Jane" };
+        db.Performers.Add(jane);
+        await db.SaveChangesAsync();
+
+        var source = new Face { PrimarySourceKey = "face-0001", PerformerId = sourceLinked ? jane.Id : null };
+        var samePerformer = new Face { PrimarySourceKey = "face-0002", PerformerId = jane.Id };
+        var weaker = weakerMatch ? new Face { PrimarySourceKey = "face-0003" } : null;
+        db.Faces.AddRange(source, samePerformer);
+        if (weaker is not null)
+        {
+            db.Faces.Add(weaker);
+        }
+
+        await db.SaveChangesAsync();
+        AddTrack(db, source.Id, 101, "run-101", "own", [1f, 0f, 0f]);
+        AddTrack(db, source.Id, 101, "run-101", "wrong", [0f, 0f, 1f]);
+        AddTrack(db, samePerformer.Id, 102, "run-102", "track", [0f, 0.1f, 0.995f]);
+        if (weaker is not null)
+        {
+            AddTrack(db, weaker.Id, 103, "run-103", "track", [0f, 0.6f, 0.8f]);
+        }
+
+        await db.SaveChangesAsync();
+        return new LinkedPerformerFaces(jane.Id, source.Id, samePerformer.Id, weaker?.Id);
+    }
+
+    private static FaceIdentitySnapshot LinkedPerformerSnapshot()
+        => new()
+        {
+            NextIdentityOrdinal = 10,
+            Identities =
+            [
+                Identity("face-0001", "video-101", [1f, 0f, 0f], [0f, 0f, 1f]),
+                Identity("face-0002", "video-102", [0f, 0.1f, 0.995f]),
+            ],
+        };
+
+    private static StoredFaceIdentity Identity(string faceKey, string assetId, params float[][] anchors)
+        => new()
+        {
+            FaceKey = faceKey,
+            LifecycleStatus = StoredFaceIdentityLifecycle.Promoted,
+            PromotionReason = "video-evidence",
+            AssetIds = [assetId],
+            Anchors = anchors.Select(static vector => new StoredFaceAnchor { ModelKey = "m", QualityScore = 20, Vector = [.. vector] }).ToList(),
+        };
+
+    private static Task<AiFaceSplitResult> SplitWrongTrackAsync(ServiceProvider provider, int sourceFaceId)
+        => new AiFaceSplitService(
+                provider.GetRequiredService<IServiceScopeFactory>(),
+                provider.GetRequiredService<AiFaceIdentityExclusionStore>())
+            .SplitAsync(sourceFaceId, "video", 101, ["wrong"]);
+
     private static void AddTrack(
         CoveContext db,
         int faceId,
