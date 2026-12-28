@@ -139,6 +139,51 @@ public sealed class AiFaceNotPresentServiceTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task Editor_PassesTheNamedPersonOnWhenMarkingNotPresent(bool offersNewFace)
+    {
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        await using var provider = CreateProvider(new TestExtensionStore());
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        var maria = new Performer { Name = "Maria" };
+        db.Performers.Add(maria);
+        await db.SaveChangesAsync();
+        var source = new Face { PrimarySourceKey = "face-0001" };
+        var closer = new Face { PrimarySourceKey = "face-0002" };
+        var expected = new Face { PrimarySourceKey = "face-0003", PerformerId = offersNewFace ? null : maria.Id };
+        db.Faces.AddRange(source, closer, expected);
+        await db.SaveChangesAsync();
+        AddOccurrence(db, source.Id, hostId: 101, runId: "run-101", vector: [0f, 1f]);
+        AddOccurrence(db, closer.Id, hostId: 102, runId: "run-102", vector: [0.1f, 0.995f]);
+        AddOccurrence(db, expected.Id, hostId: 103, runId: "run-103", vector: offersNewFace ? [1f, 0f] : [0.6f, 0.8f]);
+        await db.SaveChangesAsync();
+        var scopes = provider.GetRequiredService<IServiceScopeFactory>();
+        var exclusions = new AiFaceIdentityExclusionStore();
+        IFaceOccurrenceEditor editor = new ExtensionFaceOccurrenceEditor(
+            new AiFaceSplitService(scopes, exclusions),
+            new AiFaceNotPresentService(scopes, provider.GetRequiredService<AiFacePresenceSuppressionStore>()));
+
+        var result = await editor.MarkNotPresentAsync(
+            source.Id, "video", 101, new FaceOccurrenceTarget { PerformerId = maria.Id, NewFaceId = offersNewFace ? expected.Id : null });
+
+        Assert.Equal(expected.Id, result.TargetFaceId);
+        Assert.False(result.CreatedNewFace);
+    }
+
+    [Fact]
+    public async Task MarkNotPresent_KeepsANamedPersonOffTheCloserFacesOfOthers()
+    {
+        var (result, samePerformerId, weakerId, _) = await MarkOnlyOccurrenceAsync(
+            sourceLinked: true, weakerMatch: true, named: new FaceOccurrenceTarget { PerformerId = 999 });
+
+        Assert.True(result.CreatedNewFace);
+        Assert.NotEqual(samePerformerId, result.TargetFaceId);
+        Assert.NotEqual(weakerId, result.TargetFaceId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task MarkNotPresent_KeepsALaterRunFromAttachingThePerformersOtherFace(bool otherFaceIsOnHost)
     {
         // The next run would match the moved samples to the performer's other face. A face that is already on
@@ -156,7 +201,8 @@ public sealed class AiFaceNotPresentServiceTests
     // A face whose only occurrence is someone else, beside a closer face of the same performer. Cove sends
     // a separation here when it would leave the source face empty.
     private static async Task<(AiFaceNotPresentResult Result, int SamePerformerId, int? WeakerId, Face Target)> MarkOnlyOccurrenceAsync(
-        bool sourceLinked, bool weakerMatch, TestExtensionStore? extensionStore = null, bool otherFaceIsOnHost = false)
+        bool sourceLinked, bool weakerMatch, TestExtensionStore? extensionStore = null, bool otherFaceIsOnHost = false,
+        FaceOccurrenceTarget? named = null)
     {
         AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
         await using var provider = CreateProvider(extensionStore ?? new TestExtensionStore());
@@ -193,7 +239,7 @@ public sealed class AiFaceNotPresentServiceTests
             provider.GetRequiredService<IServiceScopeFactory>(),
             provider.GetRequiredService<AiFacePresenceSuppressionStore>());
 
-        var result = await service.MarkNotPresentAsync(source.Id, "video", 101);
+        var result = await service.MarkNotPresentAsync(source.Id, "video", 101, named);
 
         var target = await db.Faces.AsNoTracking().SingleAsync(face => face.Id == result.TargetFaceId);
         return (result, samePerformer.Id, weaker?.Id, target);

@@ -46,20 +46,97 @@ internal static class AiFaceMoveTargetFinder
             return AiFaceMoveTarget.None;
         }
 
+        return await SearchAsync(faceRepo, embeddingService, source, centroid, hostIds: null, settings, ct);
+    }
+
+    /// <summary>
+    /// The face for appearances that the user says are <paramref name="named"/>'s performer: the most similar
+    /// face of that performer at or above the consolidation threshold, or else the new face that an earlier
+    /// step of the same move created. Faces of anyone else do not qualify, so only the samples of the two
+    /// performers are read instead of every sample in the library.
+    /// </summary>
+    public static async Task<AiFaceMoveTarget> FindForPerformerAsync(
+        IFaceRepository faceRepo,
+        IEmbeddingService embeddingService,
+        Face source,
+        float[] centroid,
+        FaceOccurrenceTarget named,
+        AiFacesSettings settings,
+        CancellationToken ct)
+    {
+        Face? target = null;
+        IReadOnlyList<Face> samePerformerFaces = [];
+        if (centroid.Length > 0)
+        {
+            var namedFaces = await FacesOfAsync(faceRepo, named.PerformerId, source.Id, tracking: true, ct);
+            if (namedFaces.Count > 0)
+            {
+                var closest = await embeddingService.KnnAsync(
+                    new Vector(centroid), 1, SearchOptions(namedFaces.Select(static face => face.Id).ToArray()), ct);
+                target = closest
+                    .Where(match => 1.0 - match.Distance >= settings.ConsolidationSimilarityThreshold)
+                    .Select(match => namedFaces.First(face => face.Id == match.Embedding.HostId))
+                    .FirstOrDefault();
+            }
+
+            if (source.PerformerId is int sourcePerformerId && sourcePerformerId != named.PerformerId)
+            {
+                var otherFaces = await FacesOfAsync(faceRepo, sourcePerformerId, source.Id, tracking: false, ct);
+                if (otherFaces.Count > 0)
+                {
+                    var found = await SearchAsync(
+                        faceRepo, embeddingService, source, centroid, otherFaces.Select(static face => face.Id).ToArray(), settings, ct);
+                    samePerformerFaces = found.SamePerformerFaces;
+                }
+            }
+        }
+
+        if (target is null && named.NewFaceId is int newFaceId && newFaceId != source.Id)
+        {
+            var newFace = await faceRepo.GetFaceAsync(newFaceId, tracking: true, ct);
+            if (newFace is { MergedIntoFaceId: null } && (newFace.PerformerId is null || newFace.PerformerId == named.PerformerId))
+            {
+                target = newFace;
+            }
+        }
+
+        return new AiFaceMoveTarget(target, samePerformerFaces);
+    }
+
+    private static async Task<IReadOnlyList<Face>> FacesOfAsync(
+        IFaceRepository faceRepo, int performerId, int exceptFaceId, bool tracking, CancellationToken ct)
+        => (await faceRepo.FindFacesAsync(
+                new FaceFilter { PerformerId = performerId, IsMerged = false, Ignored = false }, tracking, ct))
+            .Where(face => face.Id != exceptFaceId)
+            .ToArray();
+
+    private static EmbeddingSearchOptions SearchOptions(IReadOnlyList<int>? hostIds, int? excludeHostId = null)
+        => new()
+        {
+            HostType = EmbeddingHostType.Face,
+            HostIds = hostIds,
+            ExcludeHostId = excludeHostId,
+            SourceKey = FaceSourceKey,
+            Modality = EmbeddingModality.Face,
+        };
+
+    private static async Task<AiFaceMoveTarget> SearchAsync(
+        IFaceRepository faceRepo,
+        IEmbeddingService embeddingService,
+        Face source,
+        float[] centroid,
+        IReadOnlyList<int>? hostIds,
+        AiFacesSettings settings,
+        CancellationToken ct)
+    {
         var query = new Vector(centroid);
         for (var searchSize = InitialSearchSize; ; searchSize *= SearchGrowth)
         {
             var matches = await embeddingService.KnnAsync(
                 query,
                 searchSize,
-                new EmbeddingSearchOptions
-                {
-                    HostType = EmbeddingHostType.Face,
-                    // The source's own samples can fill the whole result.
-                    ExcludeHostId = source.PerformerId is null ? null : source.Id,
-                    SourceKey = FaceSourceKey,
-                    Modality = EmbeddingModality.Face,
-                },
+                // The source's own samples can fill the whole result.
+                SearchOptions(hostIds, excludeHostId: source.PerformerId is null ? null : source.Id),
                 ct);
 
             var result = await SelectAsync(faceRepo, source, matches, settings.ConsolidationSimilarityThreshold, ct);

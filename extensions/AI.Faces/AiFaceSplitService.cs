@@ -78,6 +78,7 @@ internal sealed class AiFaceSplitService(
         string hostType,
         int hostId,
         IReadOnlyList<string> groupKeys,
+        FaceOccurrenceTarget? named = null,
         CancellationToken ct = default)
     {
         var normalizedHostType = NormalizeHostType(hostType);
@@ -191,8 +192,9 @@ internal sealed class AiFaceSplitService(
         var retainedCentroid = Centroid(retainedEmbeddings.Select(static embedding => embedding.Vector.ToArray()).ToArray());
 
         var sourceFaceKey = face.PrimarySourceKey;
-        var (existingTarget, samePerformerFaces) = await AiFaceMoveTargetFinder.FindAsync(
-            faceRepo, embeddingService, face, movingCentroid, settings, ct);
+        var (existingTarget, samePerformerFaces) = named is null
+            ? await AiFaceMoveTargetFinder.FindAsync(faceRepo, embeddingService, face, movingCentroid, settings, ct)
+            : await AiFaceMoveTargetFinder.FindForPerformerAsync(faceRepo, embeddingService, face, movingCentroid, named, settings, ct);
 
         // The identity graph moves first: it both mints the face key a brand-new target will carry (under
         // the store's own gate, so the ordinal cannot race another run) and rehomes the wrong person's
@@ -281,13 +283,17 @@ internal sealed class AiFaceSplitService(
 
         // The performer's other faces that matched are alike enough for the next analysis run to merge the
         // target with them, which would give the moved tracks back to the performer. Keep those apart too.
-        await exclusionStore.AddAsync(
-            samePerformerFaces
-                .Select(static other => other.PrimarySourceKey)
-                .Prepend(sourceFaceKey)
-                .Select(faceKey => AiFaceIdentityExclusionPair.TryCreate(faceKey, targetFaceKey))
-                .OfType<AiFaceIdentityExclusionPair>(),
-            ct);
+        // Not when the user named that same performer: then both faces are the same person.
+        if (named is null || named.PerformerId != face.PerformerId)
+        {
+            await exclusionStore.AddAsync(
+                samePerformerFaces
+                    .Select(static other => other.PrimarySourceKey)
+                    .Prepend(sourceFaceKey)
+                    .Select(faceKey => AiFaceIdentityExclusionPair.TryCreate(faceKey, targetFaceKey))
+                    .OfType<AiFaceIdentityExclusionPair>(),
+                ct);
+        }
 
         return new AiFaceSplitResult(
             FaceFound: true,

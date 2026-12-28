@@ -503,6 +503,112 @@ public sealed class AiFaceSplitServiceTests
         Assert.True(exclusions.Excludes("face-0003", "face-0002"));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Split_KeepsANamedPersonOffTheCloserFacesOfOthers(bool namedPerformerMatches)
+    {
+        // The unlinked face and the source performer's other face both match better than the named
+        // performer's own face, but the user has said who it is.
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        await using var provider = CreateProvider(new TestExtensionStore(), new InMemoryFaceIdentityStore(LinkedPerformerSnapshot()));
+        var faces = await SeedLinkedPerformerAsync(provider, sourceLinked: true, weakerMatch: true);
+        var (mariaId, mariaFaceId, newFaceId) = await SeedNamedPerformerAsync(provider, namedPerformerMatches);
+
+        var result = await SplitWrongTrackAsync(provider, faces.SourceId, new FaceOccurrenceTarget { PerformerId = mariaId });
+        Assert.Equal(namedPerformerMatches, result.MergedIntoExistingFace);
+        Assert.Equal(!namedPerformerMatches, result.CreatedNewFace);
+        if (namedPerformerMatches)
+        {
+            Assert.Equal(mariaFaceId, result.TargetFaceId);
+        }
+        else
+        {
+            Assert.DoesNotContain(result.TargetFaceId, new[] { faces.SourceId, faces.SamePerformerId, faces.WeakerId!.Value, mariaFaceId, newFaceId });
+        }
+
+        // The source performer's other matching face is still kept apart from where the samples went.
+        var exclusions = await provider.GetRequiredService<AiFaceIdentityExclusionStore>().LoadAsync();
+        Assert.True(exclusions.Excludes("face-0001", result.TargetFaceKey));
+        Assert.True(exclusions.Excludes("face-0002", result.TargetFaceKey));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Split_UsesTheMovesNewFaceOnlyWhenTheNamedPersonHasNoMatch(bool namedPerformerMatches, bool usesNewFace)
+    {
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        await using var provider = CreateProvider(new TestExtensionStore(), new InMemoryFaceIdentityStore(LinkedPerformerSnapshot()));
+        var faces = await SeedLinkedPerformerAsync(provider, sourceLinked: true);
+        var (mariaId, mariaFaceId, newFaceId) = await SeedNamedPerformerAsync(provider, namedPerformerMatches);
+
+        var result = await SplitWrongTrackAsync(provider, faces.SourceId, new FaceOccurrenceTarget { PerformerId = mariaId, NewFaceId = newFaceId });
+
+        Assert.False(result.CreatedNewFace);
+        Assert.Equal(usesNewFace ? newFaceId : mariaFaceId, result.TargetFaceId);
+    }
+
+    [Fact]
+    public async Task Split_DoesNotKeepFacesApartWhenTheNamedPersonIsTheSourcePerformer()
+    {
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        await using var provider = CreateProvider(new TestExtensionStore(), new InMemoryFaceIdentityStore(LinkedPerformerSnapshot()));
+        var faces = await SeedLinkedPerformerAsync(provider, sourceLinked: true, weakerMatch: true);
+
+        var result = await SplitWrongTrackAsync(provider, faces.SourceId, new FaceOccurrenceTarget { PerformerId = faces.PerformerId });
+
+        Assert.Equal(faces.SamePerformerId, result.TargetFaceId);
+        var exclusions = await provider.GetRequiredService<AiFaceIdentityExclusionStore>().LoadAsync();
+        Assert.False(exclusions.Excludes("face-0001", "face-0002"));
+    }
+
+    [Fact]
+    public async Task Editor_PassesTheNamedPersonOnWhenSplitting()
+    {
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        await using var provider = CreateProvider(new TestExtensionStore(), new InMemoryFaceIdentityStore(LinkedPerformerSnapshot()));
+        var faces = await SeedLinkedPerformerAsync(provider, sourceLinked: true, weakerMatch: true);
+        var (mariaId, mariaFaceId, _) = await SeedNamedPerformerAsync(provider, matches: true);
+        var scopes = provider.GetRequiredService<IServiceScopeFactory>();
+        IFaceOccurrenceEditor editor = new ExtensionFaceOccurrenceEditor(
+            new AiFaceSplitService(scopes, provider.GetRequiredService<AiFaceIdentityExclusionStore>()),
+            new AiFaceNotPresentService(scopes, new AiFacePresenceSuppressionStore()));
+
+        var result = await editor.SplitAsync(faces.SourceId, "video", 101, ["wrong"], new FaceOccurrenceTarget { PerformerId = mariaId });
+
+        Assert.Equal(mariaFaceId, result.TargetFaceId);
+    }
+
+    [Fact]
+    public async Task Split_DoesNotUseANewFaceThatNowBelongsToSomeoneElse()
+    {
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        await using var provider = CreateProvider(new TestExtensionStore(), new InMemoryFaceIdentityStore(LinkedPerformerSnapshot()));
+        var faces = await SeedLinkedPerformerAsync(provider, sourceLinked: true);
+        var (mariaId, _, _) = await SeedNamedPerformerAsync(provider, matches: false);
+
+        var result = await SplitWrongTrackAsync(provider, faces.SourceId, new FaceOccurrenceTarget { PerformerId = mariaId, NewFaceId = faces.SamePerformerId });
+
+        Assert.True(result.CreatedNewFace);
+    }
+
+    private static async Task<(int PerformerId, int FaceId, int NewFaceId)> SeedNamedPerformerAsync(ServiceProvider provider, bool matches)
+    {
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        var maria = new Performer { Name = "Maria" };
+        db.Performers.Add(maria);
+        await db.SaveChangesAsync();
+        var face = new Face { PrimarySourceKey = "face-0004", PerformerId = maria.Id };
+        var newFace = new Face { PrimarySourceKey = "face-0005" };
+        db.Faces.AddRange(face, newFace);
+        await db.SaveChangesAsync();
+        AddTrack(db, face.Id, 104, "run-104", "track", matches ? [0f, 0.7f, 0.714f] : [0f, 1f, 0f]);
+        await db.SaveChangesAsync();
+        return (maria.Id, face.Id, newFace.Id);
+    }
+
     private sealed record LinkedPerformerFaces(int PerformerId, int SourceId, int SamePerformerId, int? WeakerId);
 
     // Jane's main face holds one track of someone else. Her second face also holds that other person, so it
@@ -559,11 +665,11 @@ public sealed class AiFaceSplitServiceTests
             Anchors = anchors.Select(static vector => new StoredFaceAnchor { ModelKey = "m", QualityScore = 20, Vector = [.. vector] }).ToList(),
         };
 
-    private static Task<AiFaceSplitResult> SplitWrongTrackAsync(ServiceProvider provider, int sourceFaceId)
+    private static Task<AiFaceSplitResult> SplitWrongTrackAsync(ServiceProvider provider, int sourceFaceId, FaceOccurrenceTarget? named = null)
         => new AiFaceSplitService(
                 provider.GetRequiredService<IServiceScopeFactory>(),
                 provider.GetRequiredService<AiFaceIdentityExclusionStore>())
-            .SplitAsync(sourceFaceId, "video", 101, ["wrong"]);
+            .SplitAsync(sourceFaceId, "video", 101, ["wrong"], named);
 
     private static void AddTrack(
         CoveContext db,
