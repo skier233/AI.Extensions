@@ -27,6 +27,7 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
     public const string BackfillCoversJobId = "backfill-face-covers";
     public const string ConsolidateLinkedFacesJobId = "consolidate-linked-faces";
     public const string RebuildFaceSnapshotsJobId = "rebuild-face-snapshots";
+    public const string RepairMissingPerformersJobId = "repair-missing-merged-performers";
 
     // Published by Cove after a user links faces to a performer (the event's entity is the performer). Matched by
     // name, so this builds against Cove releases that never send it; there it simply never arrives.
@@ -66,6 +67,7 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         services.AddSingleton<AiFaceIdentityReconciler>();
         services.AddSingleton<AiFaceReferenceBackfillService>();
         services.AddSingleton<AiFaceCoverBackfillService>();
+        services.AddSingleton<AiFaceMissingPerformerRepairService>();
         services.AddSingleton<AiFaceIdentityWorkGate>();
         services.AddSingleton<AiFaceEvidenceRepair>();
         services.AddHttpClient();
@@ -178,6 +180,21 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
             "Chooses each face's reference snapshots again from every appearance Cove stored for it, keeping the ones that between them recognise the most of its looks rather than the sharpest close-ups. Faces then match more of their own appearances in new videos and split less. Nothing is re-scanned.",
             supportsParameters: false,
             showInTaskList: true);
+        // The task list has no preview or confirmation, so counting is a task of its own to run first.
+        Job(
+            RepairMissingPerformersJobId,
+            "Add performers missing after older face merges (once, after upgrading)",
+            RunMissingPerformerRepairAsync,
+            "AI Faces before 0.9.0 could merge an unlinked face into a linked one without adding the performer to all of its images and videos. This adds them, without re-running AI. Items are skipped if you removed a performer that a face link had added; if the performer came from elsewhere, Cove keeps no record and it can be added again. Unlinking the face removes the performer again.",
+            supportsParameters: false,
+            showInTaskList: true);
+    }
+
+    private Task RunMissingPerformerRepairAsync(IReadOnlyDictionary<string, string>? parameters, Cove.Plugins.IJobProgress progress, CancellationToken ct)
+    {
+        var services = _services ?? throw new InvalidOperationException("AI Faces is not initialized.");
+        var service = services.GetRequiredService<AiFaceMissingPerformerRepairService>();
+        return AiFacesTaskContext.RunWithoutCallerAsync(() => service.RepairAsync(progress, ct));
     }
 
     private async Task RunLinkedFaceConsolidationAsync(IReadOnlyDictionary<string, string>? parameters, Cove.Plugins.IJobProgress progress, CancellationToken ct)

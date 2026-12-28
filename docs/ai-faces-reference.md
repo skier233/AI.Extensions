@@ -249,17 +249,44 @@ A cancelled run keeps the merges it finished. Start the task again to continue; 
 
 ## 5. Maintenance and correction
 
-Open **Settings → Operations → Extension Tasks** for the three manual tasks below. The tasks operate on the library. They do not require new AI inference.
+Open **Settings → Operations → Extension Tasks** for the manual tasks below. The tasks operate on the library. They do not require new AI inference.
 
 | Task and ID | When to use it | Effect |
 | --- | --- | --- |
 | **Build missing face covers** (`backfill-face-covers`) | A face has no cover. | Build covers from stored samples. A video sample without a frame time can remain without a cover. |
 | **Re-pick face snapshots (once, after upgrading)** (`rebuild-face-snapshots`) | Faces analysed before this version keep snapshots picked by the old rule, which represent too few appearances of the person. | Select snapshots again in groups of 200 faces. This task cannot recover a missing track vector. |
 | **Combine look-alike faces of performers split into many faces** (`consolidate-linked-faces`) | A performer has many linked faces showing the same look. | Merge each performer's faces that show the same look, largest groups first. Faces that look different stay separate and are listed under **Held apart**. |
+| **Add performers missing after older face merges (once, after upgrading)** (`repair-missing-merged-performers`) | A linked face appears on an image or video that does not show its performer, and AI Faces before 0.9.0 processed the library. | Add the missing performers. See [Missing performers after older merges](#missing-performers-after-older-merges). |
 
 The [snapshot task](../extensions/AI.Faces/AiFaceAnchorRebuildService.cs) uses existing identities. It adds compatible stored vectors with a norm of at least 16 by default to the candidate set. It also keeps the existing snapshots as candidates.
 
 The [selector](../extensions/AI.Faces/AiFaceAnchorSelector.cs) chooses up to 12 snapshots to cover different appearances at the identity match threshold. At each step, the selector prefers the snapshot that covers the most additional observations. Higher quality decides a tie. The selector fills unused positions with the best available quality.
+
+### Missing performers after older merges
+
+AI Faces before 0.9.0 could merge an unlinked face into a linked face and add the performer only to the item in process. The other images and videos of the merged face did not get the performer. Later versions update all of them.
+
+1. Run **Add performers missing after older face merges (once, after upgrading)**.
+2. Read the result in **Jobs**.
+
+If items failed, read the cause in the server log. Then run the repair again.
+
+The [repair service](../extensions/AI.Faces/AiFaceMissingPerformerRepairService.cs) uses only stored data. It selects an existing item if all these conditions are true:
+
+- A linked face appears on the item. The face is not ignored and not merged.
+- The item does not have the performer of the face.
+- The `refKey` of the appearance names a different face that was merged into this face, directly or through other merges.
+
+Cove adds the performer and records that the face link owns it. If you unlink the face, Cove removes the performer.
+
+The task checks the items again at the start of each batch. Do not edit performers or face links while the task runs. The task skips an item in these cases:
+
+- Cove has an ownership record for the missing performer. This record shows that a face link added the performer and that a person or a metadata update removed it later.
+- The update would also add a performer that no merge explains, or remove a performer.
+
+If a person removed a performer that a face link did not add, there is no record. The task cannot identify this case and can add the performer again.
+
+The task saves 25 items at a time. To stop it, use **Cancel** in **Jobs**. The task completes a save that is in progress. Completed items keep their performers. Run the task again to continue.
 
 ### Reference pack maintenance
 
