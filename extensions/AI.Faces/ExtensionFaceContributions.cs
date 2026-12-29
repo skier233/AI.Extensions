@@ -86,14 +86,32 @@ internal sealed class ExtensionFaceOccurrenceEditor(
             .ToArray();
     }
 
-    public async Task<FaceOccurrenceSplitResultDto> SplitAsync(
+    public Task<FaceOccurrenceSplitResultDto> SplitAsync(
         int faceId,
         string hostType,
         int hostId,
         IReadOnlyList<string> groupKeys,
         CancellationToken cancellationToken = default)
+        => SplitCoreAsync(faceId, hostType, hostId, groupKeys, target: null, cancellationToken);
+
+    public Task<FaceOccurrenceSplitResultDto> SplitAsync(
+        int faceId,
+        string hostType,
+        int hostId,
+        IReadOnlyList<string> groupKeys,
+        FaceOccurrenceTarget target,
+        CancellationToken cancellationToken = default)
+        => SplitCoreAsync(faceId, hostType, hostId, groupKeys, target, cancellationToken);
+
+    private async Task<FaceOccurrenceSplitResultDto> SplitCoreAsync(
+        int faceId,
+        string hostType,
+        int hostId,
+        IReadOnlyList<string> groupKeys,
+        FaceOccurrenceTarget? target,
+        CancellationToken cancellationToken)
     {
-        var result = await splitService.SplitAsync(faceId, hostType, hostId, groupKeys, cancellationToken);
+        var result = await splitService.SplitAsync(faceId, hostType, hostId, groupKeys, target, cancellationToken);
         return new FaceOccurrenceSplitResultDto(
             result.FaceFound,
             result.HostHadFace,
@@ -108,13 +126,29 @@ internal sealed class ExtensionFaceOccurrenceEditor(
             result.MergedIntoExistingFace);
     }
 
-    public async Task<FaceNotPresentResultDto> MarkNotPresentAsync(
+    public Task<FaceNotPresentResultDto> MarkNotPresentAsync(
         int faceId,
         string hostType,
         int hostId,
         CancellationToken cancellationToken = default)
+        => MarkNotPresentCoreAsync(faceId, hostType, hostId, target: null, cancellationToken);
+
+    public Task<FaceNotPresentResultDto> MarkNotPresentAsync(
+        int faceId,
+        string hostType,
+        int hostId,
+        FaceOccurrenceTarget target,
+        CancellationToken cancellationToken = default)
+        => MarkNotPresentCoreAsync(faceId, hostType, hostId, target, cancellationToken);
+
+    private async Task<FaceNotPresentResultDto> MarkNotPresentCoreAsync(
+        int faceId,
+        string hostType,
+        int hostId,
+        FaceOccurrenceTarget? target,
+        CancellationToken cancellationToken)
     {
-        var result = await notPresentService.MarkNotPresentAsync(faceId, hostType, hostId, cancellationToken);
+        var result = await notPresentService.MarkNotPresentAsync(faceId, hostType, hostId, target, cancellationToken);
         return new FaceNotPresentResultDto(
             result.FaceFound,
             result.HostHadFace,

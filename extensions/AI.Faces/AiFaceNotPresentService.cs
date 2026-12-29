@@ -32,7 +32,8 @@ internal sealed class AiFaceNotPresentService(
 {
     private const string FaceSourceKey = "ext:ai.faces";
 
-    public async Task<AiFaceNotPresentResult> MarkNotPresentAsync(int faceId, string hostType, int hostId, CancellationToken ct = default)
+    public async Task<AiFaceNotPresentResult> MarkNotPresentAsync(
+        int faceId, string hostType, int hostId, FaceOccurrenceTarget? named = null, CancellationToken ct = default)
     {
         var normalizedHostType = NormalizeHostType(hostType);
         if (normalizedHostType is not ("video" or "image") || faceId <= 0 || hostId <= 0)
@@ -143,7 +144,7 @@ internal sealed class AiFaceNotPresentService(
 
         // Re-home the split-off occurrences: fold them into an existing face that matches, or a new face.
         var (target, createdNew, mergedIntoTarget, samePerformerFaces) = await ResolveTargetFaceAsync(
-            faceRepo, embeddingService, face, removeCentroid, settings, ct);
+            faceRepo, embeddingService, face, removeCentroid, named, settings, ct);
 
         var movedAppearanceCount = await faceRepo.ReassignAppearancesByRunAsync(FaceSourceKey, faceId, removeRunIds, target.Id, ct);
         await detectionRepo.ReassignRefByRunAsync(FaceSourceKey, "face", faceId, removeRunIds, target.Id, ct);
@@ -189,7 +190,14 @@ internal sealed class AiFaceNotPresentService(
             await suggestionMaintenance.InvalidateAsync([faceId, target.Id], ct);
         }
 
-        if (!string.IsNullOrWhiteSpace(face.PrimarySourceKey))
+        if (named is not null)
+        {
+            await AiFaceMoveTargetFinder.ForgetNotPresentAsync(
+                faceRepo, suppressionStore, named, target.PrimarySourceKey, removeHosts.Select(static host => (host.Type, host.Id)).ToArray(), ct);
+        }
+
+        // When the user names the source's own performer, the source may still match there: it is the same person.
+        if (!string.IsNullOrWhiteSpace(face.PrimarySourceKey) && (named is null || named.PerformerId != face.PerformerId))
         {
             await suppressionStore.AddAsync(
                 removeHosts.Select(host => new AiFacePresenceSuppression(face.PrimarySourceKey!, host.Type, host.Id)),
@@ -229,10 +237,13 @@ internal sealed class AiFaceNotPresentService(
         IEmbeddingService embeddingService,
         Face source,
         float[] removeCentroid,
+        FaceOccurrenceTarget? named,
         AiFacesSettings settings,
         CancellationToken ct)
     {
-        var match = await AiFaceMoveTargetFinder.FindAsync(faceRepo, embeddingService, source, removeCentroid, settings, ct);
+        var match = named is null
+            ? await AiFaceMoveTargetFinder.FindAsync(faceRepo, embeddingService, source, removeCentroid, settings, ct)
+            : await AiFaceMoveTargetFinder.FindForPerformerAsync(faceRepo, embeddingService, source, removeCentroid, named, settings, ct);
         if (match.Target is not null)
         {
             return (match.Target, false, true, match.SamePerformerFaces);

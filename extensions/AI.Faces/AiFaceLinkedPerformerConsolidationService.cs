@@ -115,8 +115,8 @@ internal sealed partial class AiFaceLinkedPerformerConsolidationService(IService
 
     private async Task<string[]> LoadLinkedFaceKeysAsync(int performerId, CancellationToken ct)
     {
-        // Queried directly: IFaceRepository.FindFacesAsync does not apply FaceFilter.PerformerId, and loading every
-        // linked face in the library on each link would be wasteful.
+        // Queried directly: FaceFilter cannot leave out faces with appearances of another provider, and only the keys
+        // are needed.
         await using var scope = _scopeFactory.CreateAsyncScope();
         var keys = await scope.ServiceProvider.GetRequiredService<DbContext>().Set<Face>()
             .AsNoTracking()

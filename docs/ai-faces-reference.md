@@ -304,7 +304,11 @@ The [reference check](../extensions/AI.Faces/AiFaceReferenceBackfillService.cs) 
 
 The similarity to the marked example must reach `NotPresentSplitSimilarityThreshold` (default 0.50). It must exceed the similarity to the retained identity by more than `IdentityAmbiguityMargin` (default 0.05). The extension stores the excluded hosts to prevent reassignment during a later analysis.
 
-Both services can select an existing destination. If a mean vector is available for the group, the service requests up to 20 neighbors. It discards the source face from the results. It selects the best active face that meets `ConsolidationSimilarityThreshold` (default 0.54). Otherwise it creates a face.
+Both services can select an existing destination. If a mean vector is available for the group, the service requests up to 20 neighbors. It discards the source face from the results. It selects the best active face that meets `ConsolidationSimilarityThreshold` (default 0.54). Otherwise it creates a face. If the source is linked, faces of the same performer do not qualify, and the service requests more neighbors while strong matches fill the result.
+
+If the user names a performer, only the faces of that performer can be an existing destination. Both services select the best one that meets the same threshold. If there is none, they use the new face that an earlier step of the same move created, or create one. They also remove earlier **Not present** records for the destination and the performer's other faces on the moved videos and images.
+
+If the source is linked to a different performer, the services also search the other faces of that performer, to keep them apart from the destination. If the user names the source's own performer, both faces show the same person. A split then does not record them as different people, and **Not present** does not exclude the source from the moved videos and images.
 
 Both operations can change performer assignments on media. **Not present** can hide the source if no appearances remain.
 

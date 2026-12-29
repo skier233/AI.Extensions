@@ -90,6 +90,25 @@ internal sealed class AiFacePresenceSuppressionStore
         await _store.SetAsync(StoreKey, JsonSerializer.Serialize(existing, SerializerOptions), ct);
     }
 
+    /// <summary>
+    /// Forgets decisions that a later one contradicts: the user now says that these faces are on these hosts.
+    /// </summary>
+    public async Task RemoveAsync(IEnumerable<AiFacePresenceSuppression> suppressions, CancellationToken ct = default)
+    {
+        if (_store is null)
+        {
+            return;
+        }
+
+        var obsolete = suppressions.Select(Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var existing = await LoadAsync(ct);
+        var kept = existing.Where(entry => !obsolete.Contains(Key(entry))).ToArray();
+        if (kept.Length < existing.Count)
+        {
+            await _store.SetAsync(StoreKey, JsonSerializer.Serialize(kept, SerializerOptions), ct);
+        }
+    }
+
     private static string Key(AiFacePresenceSuppression entry)
         => $"{entry.FaceKey}{NormalizeHostType(entry.HostType)}{entry.HostId}";
 
