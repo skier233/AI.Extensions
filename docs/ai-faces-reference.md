@@ -180,7 +180,7 @@ The provider requires a separate valid vector for each candidate track. The key 
 
 The source is `ext:ai.faces`. The kind is `face.embed.v1` and the family is `face.v1`. The vector must have 512 finite components and a positive length. The provider excludes semantic embeddings. Candidate and positive observations need a finite original norm of at least `AnchorMinimumEmbeddingNorm` (default 16).
 
-Missing, duplicate or incompatible candidate evidence prevents group membership. The face can remain in **Suggested**. The competitor search reads up to 512 comparable vectors per page. It does not require the competitor to have an acceptance decision or the minimum candidate norm.
+Missing, duplicate or incompatible candidate evidence prevents group membership. The face can remain in **Suggested**. The competitor search reads up to 4,096 comparable vectors per page, which is about 8 MiB of raw vector data before other buffers. It does not require the competitor to have an acceptance decision or the minimum candidate norm.
 
 ### Fixed comparison limits
 

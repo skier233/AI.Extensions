@@ -9,6 +9,9 @@ namespace AI.Faces;
 /// <summary>On-demand, read-only grouping. Never use a preview or a candidate as a new anchor.</summary>
 internal sealed class AiFaceReviewEvidenceProvider(IServiceScopeFactory scopes) : IFaceReviewEvidenceProvider
 {
+    /// <summary>Rival vectors per read: about 8 MiB of raw 512-float vectors, excluding other buffers.</summary>
+    internal const int RivalPageSize = 4096;
+
     public async Task<IReadOnlyDictionary<int, FaceReviewSupport>> CompareAsync(
         int performerId, int reviewerId, IReadOnlyCollection<int> candidateIds, CancellationToken cancellationToken)
     {
@@ -126,18 +129,19 @@ internal sealed class AiFaceReviewEvidenceProvider(IServiceScopeFactory scopes) 
         // model in SQL and fetch only the vector and paging key, even for large libraries.
         var rivals = vectors.Where(e => otherIds.Contains(e.HostId) && e.SourceKey == "ext:ai.faces"
             && e.Kind == "face.embed.v1" && e.KindFamily == "face.v1" && !e.IsSemantic && e.Dim == 512);
-        const int pageSize = 512;
         var lastId = 0;
         while (pending.Count > 0)
         {
             var page = await rivals.Where(e => e.Id > lastId)
-                .OrderBy(e => e.Id).Take(pageSize).Select(e => new { e.Id, e.Vector }).ToListAsync(ct);
+                .OrderBy(e => e.Id).Take(RivalPageSize).Select(e => new { e.Id, e.Vector }).ToListAsync(ct);
             var pageRivals = page.Select(e => Normalize(e.Vector, "")).OfType<ReviewSample>().ToArray();
             var lost = new System.Collections.Concurrent.ConcurrentBag<int>();
             Parallel.ForEach(pending, new ParallelOptions { CancellationToken = ct }, pair =>
             {
                 foreach (var rival in pageRivals)
                 {
+                    // Parallel.ForEach checks only between candidates, and one page is many comparisons.
+                    ct.ThrowIfCancellationRequested();
                     if (!pair.Value.Consider(rival))
                     {
                         lost.Add(pair.Key);
@@ -147,7 +151,7 @@ internal sealed class AiFaceReviewEvidenceProvider(IServiceScopeFactory scopes) 
             });
             foreach (var id in lost)
                 pending.Remove(id);
-            if (page.Count < pageSize)
+            if (page.Count < RivalPageSize)
                 break;
             lastId = page[^1].Id;
         }
