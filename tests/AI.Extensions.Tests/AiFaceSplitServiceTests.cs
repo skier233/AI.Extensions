@@ -593,6 +593,73 @@ public sealed class AiFaceSplitServiceTests
         Assert.True(result.CreatedNewFace);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Split_DoesNotUseAHiddenFaceOfTheNamedPerson(bool ignored)
+    {
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        await using var provider = CreateProvider(new TestExtensionStore(), new InMemoryFaceIdentityStore(LinkedPerformerSnapshot()));
+        var faces = await SeedLinkedPerformerAsync(provider, sourceLinked: true);
+        var (mariaId, mariaFaceId, newFaceId) = await SeedNamedPerformerAsync(provider, matches: true);
+        await ChangeFaceAsync(provider, mariaFaceId, face =>
+        {
+            face.Ignored = ignored;
+            face.MergedIntoFaceId = ignored ? null : newFaceId;
+        });
+
+        var result = await SplitWrongTrackAsync(provider, faces.SourceId, new FaceOccurrenceTarget { PerformerId = mariaId });
+
+        Assert.True(result.CreatedNewFace);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Split_DoesNotUseANewFaceThatIsMergedAwayOrTheSource(bool mergedAway)
+    {
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        await using var provider = CreateProvider(new TestExtensionStore(), new InMemoryFaceIdentityStore(LinkedPerformerSnapshot()));
+        var faces = await SeedLinkedPerformerAsync(provider, sourceLinked: false);
+        var (mariaId, mariaFaceId, newFaceId) = await SeedNamedPerformerAsync(provider, matches: false);
+        await ChangeFaceAsync(provider, newFaceId, face => face.MergedIntoFaceId = mariaFaceId);
+
+        var result = await SplitWrongTrackAsync(
+            provider, faces.SourceId, new FaceOccurrenceTarget { PerformerId = mariaId, NewFaceId = mergedAway ? newFaceId : faces.SourceId });
+
+        Assert.True(result.CreatedNewFace);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Split_ForgetsThatTheTargetWasNotPresentOnlyWhenAPersonIsNamed(bool namesPerson)
+    {
+        AiFacesSettingsRuntime.Attach(new FixedSettingsStore());
+        await using var provider = CreateProvider(new TestExtensionStore(), new InMemoryFaceIdentityStore(LinkedPerformerSnapshot()));
+        var faces = await SeedLinkedPerformerAsync(provider, sourceLinked: false);
+        var suppressions = new AiFacePresenceSuppressionStore();
+        suppressions.Attach(new TestExtensionStore());
+        await suppressions.AddAsync([new("face-0002", "video", 101), new("face-0002", "video", 555)]);
+        var service = new AiFaceSplitService(
+            provider.GetRequiredService<IServiceScopeFactory>(), provider.GetRequiredService<AiFaceIdentityExclusionStore>(), suppressions);
+
+        var result = await service.SplitAsync(
+            faces.SourceId, "video", 101, ["wrong"], namesPerson ? new FaceOccurrenceTarget { PerformerId = faces.PerformerId } : null);
+
+        Assert.Equal(faces.SamePerformerId, result.TargetFaceId);
+        Assert.Equal(!namesPerson, (await suppressions.GetSuppressedFaceKeysAsync("video", 101)).Contains("face-0002"));
+        Assert.Contains("face-0002", await suppressions.GetSuppressedFaceKeysAsync("video", 555));
+    }
+
+    private static async Task ChangeFaceAsync(ServiceProvider provider, int faceId, Action<Face> change)
+    {
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        change(await db.Faces.SingleAsync(face => face.Id == faceId));
+        await db.SaveChangesAsync();
+    }
+
     private static async Task<(int PerformerId, int FaceId, int NewFaceId)> SeedNamedPerformerAsync(ServiceProvider provider, bool matches)
     {
         await using var scope = provider.CreateAsyncScope();

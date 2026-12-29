@@ -190,7 +190,14 @@ internal sealed class AiFaceNotPresentService(
             await suggestionMaintenance.InvalidateAsync([faceId, target.Id], ct);
         }
 
-        if (!string.IsNullOrWhiteSpace(face.PrimarySourceKey))
+        if (named is not null)
+        {
+            await AiFaceMoveTargetFinder.ForgetNotPresentAsync(
+                faceRepo, suppressionStore, named, target.PrimarySourceKey, removeHosts.Select(static host => (host.Type, host.Id)).ToArray(), ct);
+        }
+
+        // When the user names the source's own performer, the source may still match there: it is the same person.
+        if (!string.IsNullOrWhiteSpace(face.PrimarySourceKey) && (named is null || named.PerformerId != face.PerformerId))
         {
             await suppressionStore.AddAsync(
                 removeHosts.Select(host => new AiFacePresenceSuppression(face.PrimarySourceKey!, host.Type, host.Id)),

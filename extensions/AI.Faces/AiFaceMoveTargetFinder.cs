@@ -103,6 +103,27 @@ internal static class AiFaceMoveTargetFinder
         return new AiFaceMoveTarget(target, samePerformerFaces);
     }
 
+    /// <summary>
+    /// Naming a person says that they are on these videos and images. Forgets earlier decisions that the target,
+    /// or any other face of that performer, is not present there: the next run may match any of them.
+    /// </summary>
+    public static async Task ForgetNotPresentAsync(
+        IFaceRepository faceRepo,
+        AiFacePresenceSuppressionStore suppressionStore,
+        FaceOccurrenceTarget named,
+        string? targetFaceKey,
+        IReadOnlyCollection<(string Type, int Id)> hosts,
+        CancellationToken ct)
+    {
+        var faces = await faceRepo.FindFacesAsync(new FaceFilter { PerformerId = named.PerformerId, IsMerged = false }, tracking: false, ct);
+        await suppressionStore.RemoveAsync(
+            faces.Select(static face => face.PrimarySourceKey)
+                .Append(targetFaceKey)
+                .Where(static faceKey => !string.IsNullOrWhiteSpace(faceKey))
+                .SelectMany(faceKey => hosts.Select(host => new AiFacePresenceSuppression(faceKey!, host.Type, host.Id))),
+            ct);
+    }
+
     private static async Task<IReadOnlyList<Face>> FacesOfAsync(
         IFaceRepository faceRepo, int performerId, int exceptFaceId, bool tracking, CancellationToken ct)
         => (await faceRepo.FindFacesAsync(

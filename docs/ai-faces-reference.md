@@ -306,7 +306,9 @@ The similarity to the marked example must reach `NotPresentSplitSimilarityThresh
 
 Both services can select an existing destination. If a mean vector is available for the group, the service requests up to 20 neighbors. It discards the source face from the results. It selects the best active face that meets `ConsolidationSimilarityThreshold` (default 0.54). Otherwise it creates a face. If the source is linked, faces of the same performer do not qualify, and the service requests more neighbors while strong matches fill the result.
 
-If the user names a performer, both services compare only the faces of that performer, and select the best one that meets the same threshold. Otherwise they use the new face that an earlier step of the same move created, or create one. They also search the other faces of the source performer, to keep them apart from the destination.
+If the user names a performer, only the faces of that performer can be an existing destination. Both services select the best one that meets the same threshold. If there is none, they use the new face that an earlier step of the same move created, or create one. They also remove earlier **Not present** records for the destination and the performer's other faces on the moved videos and images.
+
+If the source is linked to a different performer, the services also search the other faces of that performer, to keep them apart from the destination. If the user names the source's own performer, both faces show the same person. A split then does not record them as different people, and **Not present** does not exclude the source from the moved videos and images.
 
 Both operations can change performer assignments on media. **Not present** can hide the source if no appearances remain.
 

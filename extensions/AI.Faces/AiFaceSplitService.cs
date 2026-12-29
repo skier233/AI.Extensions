@@ -68,7 +68,8 @@ internal sealed record AiFaceSplitResult(
 /// </summary>
 internal sealed class AiFaceSplitService(
     IServiceScopeFactory scopeFactory,
-    AiFaceIdentityExclusionStore exclusionStore)
+    AiFaceIdentityExclusionStore exclusionStore,
+    AiFacePresenceSuppressionStore? suppressionStore = null)
 {
     private const string FaceSourceKey = "ext:ai.faces";
     private const string TrackKeyMetadataKey = "trackKey";
@@ -293,6 +294,12 @@ internal sealed class AiFaceSplitService(
                     .Select(faceKey => AiFaceIdentityExclusionPair.TryCreate(faceKey, targetFaceKey))
                     .OfType<AiFaceIdentityExclusionPair>(),
                 ct);
+        }
+
+        if (named is not null && suppressionStore is not null)
+        {
+            await AiFaceMoveTargetFinder.ForgetNotPresentAsync(
+                faceRepo, suppressionStore, named, targetFaceKey, [(normalizedHostType, hostId)], ct);
         }
 
         return new AiFaceSplitResult(
