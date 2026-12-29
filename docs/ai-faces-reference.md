@@ -81,7 +81,9 @@ The identity search requests up to 20 candidates per query vector. For each inpu
 
 If the identity already includes the asset, the extension can decrease the minimum by 0.07 to 0.43. Overlapping frame ranges prevent this decrease. The minimum cannot go below zero.
 
-A lead below the identity margin usually prevents assignment. An exception applies if every close competitor appears to duplicate the best identity. Each pair must have compatible references, no exclusion and a score at least equal to `ConsolidationSimilarityThreshold`.
+A lead below the identity margin usually prevents assignment. An exception applies if every close competitor appears to duplicate the best identity. Each pair must have compatible references, no exclusion and a score at least equal to `ConsolidationSimilarityThreshold`. The exception does not apply if any two close candidates, the best identity included, have links to different performers. The extension then creates a separate identity if the observation quality permits it.
+
+Reconciliation during analysis repeats this check before each merge of an identity without a performer link. It prevents the merge if the linked faces that match about as well as the merge partner, or better, belong to different performers. The limit is `IdentityAmbiguityMargin`. Recorded exclusions and conflicting references remove a face from this comparison. The extension calculates the result from the loaded identities in each run and does not store it. Thus the identity can merge later if a link, an exclusion or new evidence resolves the conflict.
 
 During an update, the extension discards a new snapshot if its similarity to a stored snapshot is at least 0.975. It keeps up to 12 snapshots and the 32 most recent distinct asset IDs for each identity. These limits do not remove the other appearances from Cove.
 

@@ -180,6 +180,14 @@ internal sealed class AiFaceIdentityReconciler
                     continue;
                 }
 
+                // Not settled: the verdict also depends on the undecided face's other matches, which the
+                // settled entry does not track.
+                if (IsTornBetweenPerformers(source, best!, snapshot, settings, context, vectors)
+                    || IsTornBetweenPerformers(best!, source, snapshot, settings, context, vectors))
+                {
+                    continue;
+                }
+
                 var target = ChooseMergeTarget(source, best!, context);
                 var duplicate = ReferenceEquals(target, source) ? best! : source;
                 MergeInto(target, duplicate);
@@ -279,6 +287,36 @@ internal sealed class AiFaceIdentityReconciler
         => (!HasConflictingReference(left, right) || context.LinksSamePerformer(left, right))
            && !context.Excludes(left, right)
            && !context.LinksDifferentPerformers(left, right);
+
+    // Whether merging an unlinked identity with this partner would guess between two performers: the faces
+    // that match it about as well as the partner does, or better, are linked to different ones. The scan
+    // cannot see this from a linked partner's side, where the other performer's face is vetoed and so never
+    // appears as a rival. Faces the identity cannot merge with are no alternative and do not count. Runs
+    // only for a merge about to happen, over the loaded identities.
+    private static bool IsTornBetweenPerformers(
+        StoredFaceIdentity identity,
+        StoredFaceIdentity partner,
+        FaceIdentitySnapshot snapshot,
+        AiFacesSettings settings,
+        AiFaceReconciliationContext context,
+        FaceAnchorVectorCache vectors)
+    {
+        if (!context.KeepsLinkConflictsApart
+            || context.LinkedPerformers is not { } links
+            || links.TryGet(identity.FaceKey, out _))
+        {
+            return false;
+        }
+
+        var identityVectors = vectors.Get(identity);
+        var partnerScore = ScoreAnchors(identityVectors, vectors.Get(partner));
+        return links.NameDifferentPerformers(snapshot.Identities
+            .Where(candidate => !ReferenceEquals(candidate, identity)
+                && links.TryGet(candidate.FaceKey, out _)
+                && CanConsiderMerge(identity, candidate, context)
+                && (partnerScore - ScoreAnchors(identityVectors, vectors.Get(candidate))) < settings.IdentityAmbiguityMargin)
+            .Select(static candidate => candidate.FaceKey));
+    }
 
     internal static StoredFaceIdentity ChooseMergeTarget(StoredFaceIdentity left, StoredFaceIdentity right, AiFaceReconciliationContext context)
     {
