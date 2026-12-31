@@ -19,6 +19,45 @@ namespace AI.Extensions.Tests;
 public sealed class AiFaceSuggesterTests
 {
     [Fact]
+    public async Task IdentifyUploadSearchesEachDetectionWithoutChangingSnapshots()
+    {
+        await using var provider = CreateProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        float[] vector = [1, ..new float[511]];
+        db.Faces.Add(new Face { Id = 1 });
+        db.Embeddings.Add(CreateFaceEmbedding(1, vector));
+        SeedSnapshotsFromEmbeddings(db);
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        var result = new AI.Extensions.Abstractions.AiAnalyzeResult
+        {
+            MediaKind = "image",
+            AssetAnalysis = new()
+            {
+                Detections = [
+                    new("face_detections", 0, "face", .91, new(.1, .2, .5, .8)),
+                    new("face_detections", 1, "face", .85, new(110, 30, 190, 80)),
+                    new("face_detections", 2, "face", .93, new(10, 10, 20, 20))
+                ],
+                Embeddings = [
+                    new("face_embeddings", "region", [0, 1, ..new float[510]], 22, 2),
+                    new("face_embeddings", "region", vector, 22, 0)
+                ]
+            }
+        };
+        var probes = await AiFaceIdentificationProvider.SearchAsync(db, result, 200, 100, .5, default);
+        Assert.Equal(3, probes.Count);
+        Assert.Equal(new FaceBox(20, 20, 80, 60), probes[0].BoundingBox);
+        Assert.Equal(1, Assert.Single(probes[0].Candidates).FaceId);
+        Assert.Equal(new FaceBox(110, 30, 80, 50), probes[1].BoundingBox);
+        Assert.Empty(probes[1].Candidates);
+        Assert.Empty(probes[2].Candidates);
+        Assert.False(db.ChangeTracker.HasChanges());
+    }
+
+    [Fact]
     public async Task BatchKeepsLocalSimilarityAndEvidenceSeparateForEachSource()
     {
         await using var provider = CreateProvider();

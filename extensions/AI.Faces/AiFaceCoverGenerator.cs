@@ -322,7 +322,7 @@ internal static class AiFaceCoverGenerator
             repairedY2);
     }
 
-    private static bool IsNormalized(AiBoundingBox boundingBox)
+    internal static bool IsNormalized(AiBoundingBox boundingBox)
         => boundingBox.X1 >= 0.0
            && boundingBox.Y1 >= 0.0
            && boundingBox.X2 <= 1.000001

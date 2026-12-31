@@ -372,7 +372,7 @@ internal sealed partial class AiFaceSuggester(
                 hits.AddRange(await AiFaceAnchorSearch.NearestAsync(db, query, CandidateK, identity.Id, cancellationToken));
         }
 
-        var faceIdByIdentity = await ResolveFacesOfIdentitiesAsync(
+        var faceIdByIdentity = await ResolveFacesOfIdentitiesAsync(db,
             hitsByFace.Values.SelectMany(static hits => hits).Select(static hit => hit.IdentityId).Distinct().ToArray(),
             cancellationToken);
         foreach (var (faceId, hits) in hitsByFace)
@@ -385,7 +385,7 @@ internal sealed partial class AiFaceSuggester(
         return rawByFace;
     }
 
-    private async Task<Dictionary<int, int>> ResolveFacesOfIdentitiesAsync(IReadOnlyCollection<int> identityIds, CancellationToken cancellationToken)
+    internal static async Task<Dictionary<int, int>> ResolveFacesOfIdentitiesAsync(DbContext db, IReadOnlyCollection<int> identityIds, CancellationToken cancellationToken)
     {
         if (identityIds.Count == 0)
             return [];
