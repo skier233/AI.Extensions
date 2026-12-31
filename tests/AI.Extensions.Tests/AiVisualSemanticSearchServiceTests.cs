@@ -347,13 +347,15 @@ public sealed class AiVisualSemanticSearchServiceTests
             var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
             var source = new Video { Title = "Union Source" };
             var secondIntervalMatch = new Video { Title = "Second Interval Match" };
-            db.Videos.AddRange(source, secondIntervalMatch);
+            var assetOnly = new Video { Title = "Whole video only" };
+            db.Videos.AddRange(source, secondIntervalMatch, assetOnly);
             await db.SaveChangesAsync();
             sourceId = source.Id;
 
             db.Embeddings.AddRange(
                 CreateVisualEmbedding(EmbeddingHostType.Video, source.Id, [1f, 0f], sectionIndex: 1, startSec: 0, endSec: 10, isSemantic: false),
                 CreateVisualEmbedding(EmbeddingHostType.Video, source.Id, [0f, 1f], sectionIndex: 2, startSec: 40, endSec: 50, isSemantic: false),
+                CreateVisualEmbedding(EmbeddingHostType.Video, assetOnly.Id, [0f, 1f], sectionIndex: 0, isSemantic: false),
                 CreateVisualEmbedding(EmbeddingHostType.Video, secondIntervalMatch.Id, [0f, 1f], sectionIndex: 1, startSec: 4, endSec: 12, isSemantic: false));
             await db.SaveChangesAsync();
         }
