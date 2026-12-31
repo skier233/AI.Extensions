@@ -96,6 +96,27 @@ public sealed class NsfwAiServerClient(HttpClient httpClient, IAiModelCatalogCac
     public Task<JsonElement> AnalyzeImagesAsync(AiCoreConnectionSettings settings, ImageAnalyzeRequest request, CancellationToken ct = default)
         => PostJsonAsync(settings, "/v4/analyze/images", request, ct);
 
+    // The upload route takes a JSON form field and the bytes, without a library path.
+    // Disposing the multipart request also closes the supplied JPEG stream.
+    internal async Task<JsonElement> AnalyzeUploadedJpegAsync(AiCoreConnectionSettings settings, string id,
+        Stream jpeg, IReadOnlyList<AnalyzeWantRequest> want, CancellationToken ct)
+    {
+        using var form = new MultipartFormDataContent();
+        var options = new
+        {
+            Ids = new[] { id },
+            Want = want,
+            LoadPolicy = settings.DefaultLoadPolicy,
+            Threshold = settings.DefaultThreshold,
+            ReturnConfidence = true
+        };
+        form.Add(new StringContent(JsonSerializer.Serialize(options, SnakeCaseJson)), "request");
+        var image = new StreamContent(jpeg);
+        image.Headers.ContentType = new("image/jpeg");
+        form.Add(image, "images", "image.jpg");
+        return await PostContentAsync(settings, "/v4/analyze/images/upload", form, ct);
+    }
+
     public Task<JsonElement> AnalyzeVideoAsync(AiCoreConnectionSettings settings, VideoAnalyzeRequest request, CancellationToken ct = default)
         => PostJsonAsync(settings, "/v4/analyze/video", request, ct);
 
@@ -144,14 +165,14 @@ public sealed class NsfwAiServerClient(HttpClient httpClient, IAiModelCatalogCac
         return result ?? throw new InvalidOperationException($"The AI server returned an empty response for '{relativePath}'.");
     }
 
-    private async Task<JsonElement> PostJsonAsync<TRequest>(AiCoreConnectionSettings settings, string relativePath, TRequest payload, CancellationToken ct)
+    private Task<JsonElement> PostJsonAsync<TRequest>(AiCoreConnectionSettings settings, string relativePath, TRequest payload, CancellationToken ct)
+        => PostContentAsync(settings, relativePath, JsonContent.Create(payload, options: SnakeCaseJson), ct);
+
+    private async Task<JsonElement> PostContentAsync(AiCoreConnectionSettings settings, string relativePath, HttpContent content, CancellationToken ct)
     {
         var normalized = settings.Normalize();
         using var timeout = CreateTimeoutSource(normalized, ct);
-        using var request = new HttpRequestMessage(HttpMethod.Post, BuildUri(normalized, relativePath))
-        {
-            Content = JsonContent.Create(payload, options: SnakeCaseJson),
-        };
+        using var request = new HttpRequestMessage(HttpMethod.Post, BuildUri(normalized, relativePath)) { Content = content };
         using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         await EnsureSuccessAsync(response, relativePath, timeout.Token);
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
