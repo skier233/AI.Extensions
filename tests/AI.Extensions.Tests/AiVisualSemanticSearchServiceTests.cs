@@ -29,7 +29,7 @@ public sealed class AiVisualSemanticSearchServiceTests
         await using (var scope = provider.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
-            var nearVideo = new Video { Title = "Blue Room" };
+            var nearVideo = new Video { Title = "Blue Room", PrimaryFileId = 42 };
             var farVideo = new Video { Title = "Red Hall" };
             db.Videos.AddRange(nearVideo, farVideo);
             await db.SaveChangesAsync();
@@ -53,6 +53,7 @@ public sealed class AiVisualSemanticSearchServiceTests
         Assert.Equal(2, results.Count);
         Assert.Equal(2, response.TotalCount);
         Assert.Equal("Blue Room", results[0].Title);
+        Assert.Equal(42, results[0].PrimaryFileId);
         Assert.Equal("Red Hall", results[1].Title);
     }
 
@@ -417,9 +418,39 @@ public sealed class AiVisualSemanticSearchServiceTests
             SourceRunId = "run-visual",
         };
 
-    private static ServiceProvider CreateProvider(ITextEncoder? textEncoder = null)
+    [Fact]
+    public async Task SearchVideos_UsesTheHostsListProjectionInVisualOrder()
+    {
+        var seen = new List<int>();
+        await using var provider = CreateProvider(present: (items, _) =>
+        {
+            seen.AddRange(items.Select(item => item.Id));
+            return Task.FromResult(new List<Cove.Core.DTOs.VideoDto>());
+        });
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        var far = new Video { Title = "First added" };
+        var near = new Video { Title = null };
+        db.Videos.AddRange(far, near);
+        await db.SaveChangesAsync();
+        db.Embeddings.AddRange(
+            CreateVisualEmbedding(EmbeddingHostType.Video, far.Id, [0, 1], 0),
+            CreateVisualEmbedding(EmbeddingHostType.Video, near.Id, [1, 0], 2));
+        await db.SaveChangesAsync();
+        var search = scope.ServiceProvider.GetRequiredService<AiVisualSemanticSearchService>();
+        var result = await search.SearchVideosAsync(new AiVisualSemanticSearchRequest<VideoFilter>
+        {
+            FindFilter = new FindFilter { Q = "blue room", Page = 1, PerPage = 25 }
+        });
+        Assert.Equal(new[] { near.Id, far.Id }, seen);
+        Assert.Empty(result.Items);
+    }
+
+    private static ServiceProvider CreateProvider(ITextEncoder? textEncoder = null,
+        Func<IReadOnlyList<Video>, CancellationToken, Task<List<Cove.Core.DTOs.VideoDto>>>? present = null)
     {
         var services = new ServiceCollection();
+        if (present != null) services.AddSingleton(present);
         var databaseName = $"ai-visual-semantic-search-{Guid.NewGuid():N}";
         var databaseRoot = new InMemoryDatabaseRoot();
         services.AddDbContext<CoveContext>(options => options.UseInMemoryDatabase(databaseName, databaseRoot));

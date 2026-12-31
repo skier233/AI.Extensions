@@ -81,7 +81,8 @@ internal sealed class AiVisualSemanticSearchService(
     IImageRepository imageRepository,
     AiVisualLocalTextEncoder localTextEncoder,
     IUserEngagementService? engagementService = null,
-    ICurrentPrincipalAccessor? principalAccessor = null)
+    ICurrentPrincipalAccessor? principalAccessor = null,
+    Func<IReadOnlyList<Video>, CancellationToken, Task<List<VideoDto>>>? presentVideoPage = null)
 {
     private const string VisualSourceKey = "ext:ai.visual";
     private const string VisualFeatureKind = "visual.feature.v1";
@@ -1195,20 +1196,17 @@ internal sealed class AiVisualSemanticSearchService(
 
     private async Task<List<VideoDto>> BuildVideoResultsAsync(IReadOnlyList<EmbeddingSearchResult> ranked, CancellationToken ct)
     {
+        if (ranked.Count == 0) return [];
         var hostIds = ranked.Select(static match => match.Embedding.HostId).Distinct().ToList();
-        var (videos, _) = await _videoRepository.FindAsync(new VideoFilter { Ids = hostIds }, new FindFilter { Page = 1, PerPage = Math.Max(hostIds.Count, 1) }, ct);
+        var (videos, _) = await _videoRepository.FindAsync(new VideoFilter { Ids = hostIds }, new FindFilter { Page = 1, PerPage = hostIds.Count, SkipCount = true }, ct);
         var videoMap = videos.ToDictionary(static v => v.Id);
 
-        var results = new List<VideoDto>(ranked.Count);
-        foreach (var match in ranked)
-        {
-            if (videoMap.TryGetValue(match.Embedding.HostId, out var video))
-            {
-                results.Add(MapVideo(video, null, false));
-            }
-        }
-
-        return results;
+        var ordered = hostIds.Where(videoMap.ContainsKey).Select(id => videoMap[id]).ToArray();
+        // The host batches effective tag IDs and supplies exactly the same file, performer
+        // and display metadata as the standard video list, without another HTTP request.
+        if (presentVideoPage != null)
+            return await presentVideoPage(ordered, ct);
+        return ordered.Select(video => MapVideo(video, null, false)).ToList();
     }
 
     private async Task<List<ImageDto>> BuildImageResultsAsync(IReadOnlyList<EmbeddingSearchResult> ranked, CancellationToken ct)
@@ -1282,7 +1280,10 @@ internal sealed class AiVisualSemanticSearchService(
             [],
             video.CustomFields,
             video.CreatedAt.ToString("o"),
-            video.UpdatedAt.ToString("o"));
+            video.UpdatedAt.ToString("o"))
+        {
+            PrimaryFileId = video.ParentVideo?.PrimaryFileId ?? video.PrimaryFileId,
+        };
 
     private ImageDto MapImage(Image image)
         => new(
