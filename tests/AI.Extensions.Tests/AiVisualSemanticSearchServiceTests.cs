@@ -240,7 +240,26 @@ public sealed class AiVisualSemanticSearchServiceTests
     }
 
     [Fact]
-    public async Task SearchAsync_ReturnsEmptyWhenTextEncoderTimesOutAndLocalEncoderUnavailable()
+    public async Task SearchVideos_AllowsAnEncoderToStartBeyondTheFormerDeadline()
+    {
+        await using var provider = CreateProvider(new SlowTextEncoder(600));
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        var video = new Video { Title = "Room" };
+        db.Videos.Add(video);
+        await db.SaveChangesAsync();
+        db.Embeddings.Add(CreateVisualEmbedding(EmbeddingHostType.Video, video.Id, [0f, 1f], 0));
+        await db.SaveChangesAsync();
+        var service = scope.ServiceProvider.GetRequiredService<AiVisualSemanticSearchService>();
+        var response = await service.SearchVideosAsync(new AiVisualSemanticSearchRequest<VideoFilter>
+        {
+            FindFilter = new FindFilter { Q = "room", Page = 1, PerPage = 10 },
+        });
+        Assert.Equal(video.Id, Assert.Single(response.Items).Id);
+    }
+
+    [Fact]
+    public async Task SearchAsync_ReportsUnavailableWhenTextEncoderTimesOutAndLocalEncoderUnavailable()
     {
         await using var provider = CreateProvider(new SlowTextEncoder());
         await using (var scope = provider.CreateAsyncScope())
@@ -262,17 +281,14 @@ public sealed class AiVisualSemanticSearchServiceTests
         await using var searchScope = provider.CreateAsyncScope();
         var service = searchScope.ServiceProvider.GetRequiredService<AiVisualSemanticSearchService>();
 
-        var response = await service.SearchImagesAsync(new AiVisualSemanticSearchRequest<ImageFilter>
+        await Assert.ThrowsAsync<VisualEncoderUnavailableException>(() => service.SearchImagesAsync(new AiVisualSemanticSearchRequest<ImageFilter>
         {
             FindFilter = new FindFilter { Q = "window", Page = 1, PerPage = 10 },
-        });
-
-        Assert.Empty(response.Items);
-        Assert.Equal(0, response.TotalCount);
+        }));
     }
 
     [Fact]
-    public async Task SearchAsync_ReturnsEmptyWhenTextEncoderFailsAndNoLocalSeedsExist()
+    public async Task SearchAsync_ReportsUnavailableWhenTextEncoderFailsAndNoLocalEncoderExists()
     {
         await using var provider = CreateProvider(new ThrowingTextEncoder());
         await using (var scope = provider.CreateAsyncScope())
@@ -289,13 +305,10 @@ public sealed class AiVisualSemanticSearchServiceTests
         await using var searchScope = provider.CreateAsyncScope();
         var service = searchScope.ServiceProvider.GetRequiredService<AiVisualSemanticSearchService>();
 
-        var response = await service.SearchImagesAsync(new AiVisualSemanticSearchRequest<ImageFilter>
+        await Assert.ThrowsAsync<VisualEncoderUnavailableException>(() => service.SearchImagesAsync(new AiVisualSemanticSearchRequest<ImageFilter>
         {
             FindFilter = new FindFilter { Q = "missing", Page = 1, PerPage = 10 },
-        });
-
-        Assert.Empty(response.Items);
-        Assert.Equal(0, response.TotalCount);
+        }));
     }
 
     [Fact]
@@ -443,13 +456,13 @@ public sealed class AiVisualSemanticSearchServiceTests
             => Task.FromResult(new Vector(new[] { 1f, 0f }));
     }
 
-    private sealed class SlowTextEncoder : ITextEncoder
+    private sealed class SlowTextEncoder(int delayMilliseconds = Timeout.Infinite) : ITextEncoder
     {
         public string KindFamily => "semantic.v1";
 
         public async Task<Vector> EncodeAsync(string text, CancellationToken cancellationToken = default)
         {
-            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            await Task.Delay(delayMilliseconds, cancellationToken);
             return new Vector(new[] { 0f, 1f });
         }
     }

@@ -102,7 +102,7 @@ internal sealed class AiVisualSemanticSearchService(
     // diversification, and paging (>> MaxSimilarResults).
     private const int MaxKnnCandidates = 2000;
     private const int MaxFilteredIds = 100_000;
-    private const int FastTextEncodeTimeoutMilliseconds = 400;
+    private const int FastTextEncodeTimeoutMilliseconds = 8000;
     private const int LocalTextSeedLimit = 48;
     private const int LocalTextSeedScanLimit = 500;
     private const int MaxPartSimilarityQueries = 4;
@@ -796,11 +796,7 @@ internal sealed class AiVisualSemanticSearchService(
             return [];
         }
 
-        var queryVector = await EncodeQueryVectorAsync(query, hostType, allowedIds, ct);
-        if (queryVector is null)
-        {
-            return [];
-        }
+        var queryVector = await EncodeQueryVectorAsync(query, ct);
 
         var matches = await _embeddingService.KnnAsync(
             queryVector,
@@ -836,7 +832,7 @@ internal sealed class AiVisualSemanticSearchService(
         return ApplyVisualCandidateCutoff(grouped);
     }
 
-    private async Task<Vector?> EncodeQueryVectorAsync(string query, EmbeddingHostType targetHostType, IReadOnlySet<int>? allowedIds, CancellationToken ct)
+    private async Task<Vector> EncodeQueryVectorAsync(string query, CancellationToken ct)
     {
         var fastVector = await TryEncodeWithRegisteredEncoderAsync(query, ct);
         if (fastVector is not null)
@@ -844,13 +840,8 @@ internal sealed class AiVisualSemanticSearchService(
             return fastVector;
         }
 
-        var localVector = _localTextEncoder.TryEncode(query);
-        if (localVector is not null)
-        {
-            return localVector;
-        }
-
-        return null;
+        ct.ThrowIfCancellationRequested();
+        return _localTextEncoder.TryEncode(query) ?? throw new VisualEncoderUnavailableException();
     }
 
     private async Task<Vector?> TryEncodeWithRegisteredEncoderAsync(string query, CancellationToken ct)
@@ -1536,3 +1527,6 @@ internal sealed class AiVisualSemanticSearchService(
         }
     }
 }
+
+internal sealed class VisualEncoderUnavailableException()
+    : InvalidOperationException("Visual search needs a ready text encoder. Check the AI model server and try again.");
