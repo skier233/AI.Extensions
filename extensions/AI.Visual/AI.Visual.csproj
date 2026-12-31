@@ -2,6 +2,9 @@
   <PropertyGroup>
     <AssemblyName>AI.Visual</AssemblyName>
     <RootNamespace>AI.Visual</RootNamespace>
+    <!-- Use the published ID-filter contracts. Detect newer ranking options on the host at runtime. -->
+    <CoveSdkVersion>1.8.0</CoveSdkVersion>
+    <CoveCoreVersion>1.8.0</CoveCoreVersion>
   </PropertyGroup>
 
   <ItemGroup>
