@@ -23,6 +23,51 @@ namespace AI.Extensions.Tests;
 public sealed class AiVisualSemanticSearchServiceTests
 {
     [Fact]
+    public async Task SearchVideos_KeepsMatchesBehindAThousandSectionsOfOneVideo()
+    {
+        await using var provider = CreateProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        var first = new Video { Title = "Many sections" };
+        var second = new Video { Title = "One section" };
+        db.Videos.AddRange(first, second);
+        await db.SaveChangesAsync();
+        db.Embeddings.AddRange(Enumerable.Range(1, 1500)
+            .Select(i => CreateVisualEmbedding(EmbeddingHostType.Video, first.Id, [1, 0], i)));
+        db.Embeddings.Add(CreateVisualEmbedding(EmbeddingHostType.Video, second.Id, [.99f, .01f], 1));
+        await db.SaveChangesAsync();
+        var service = scope.ServiceProvider.GetRequiredService<AiVisualSemanticSearchService>();
+        var results = await service.SearchVideosAsync(new AiVisualSemanticSearchRequest<VideoFilter>
+        {
+            FindFilter = new FindFilter { Q = "blue room", Page = 1, PerPage = 250 },
+        });
+        Assert.Equal(new[] { first.Id, second.Id }, results.Items.Select(x => x.Id));
+    }
+
+    [Fact]
+    public async Task SearchVideos_FiltersBeforeTakingNearestSections()
+    {
+        await using var provider = CreateProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<CoveContext>();
+        var excluded = new Video { Title = "Excluded" };
+        var wanted = new Video { Title = "Allowed" };
+        db.Videos.AddRange(excluded, wanted);
+        await db.SaveChangesAsync();
+        db.Embeddings.AddRange(Enumerable.Range(1, 2001)
+            .Select(section => CreateVisualEmbedding(EmbeddingHostType.Video, excluded.Id, [1, 0], section)));
+        db.Embeddings.Add(CreateVisualEmbedding(EmbeddingHostType.Video, wanted.Id, [.9f, .1f], 7));
+        await db.SaveChangesAsync();
+        var service = scope.ServiceProvider.GetRequiredService<AiVisualSemanticSearchService>();
+        var response = await service.SearchVideosAsync(new AiVisualSemanticSearchRequest<VideoFilter>
+        {
+            FindFilter = new FindFilter { Q = "blue room", Page = 1, PerPage = 250 },
+            ObjectFilter = new VideoFilter { Ids = [wanted.Id] }
+        });
+        Assert.Equal(wanted.Id, Assert.Single(response.Items).Id);
+    }
+
+    [Fact]
     public async Task SearchAsync_ReturnsDistinctVideoMatchesOrderedByVisualDistance()
     {
         await using var provider = CreateProvider();
