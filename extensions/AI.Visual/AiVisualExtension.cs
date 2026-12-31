@@ -52,6 +52,10 @@ public sealed class AiVisualExtension : FullExtensionBase
                 var request = await AiVisualSearchRequestReader.ReadAsync<VideoFilter>(httpRequest, ct);
                 return Results.Ok(await searchService.SearchVideosAsync(request, ct));
             }
+            catch (VisualEncoderUnavailableException ex)
+            {
+                return Results.Json(new { code = "visual_encoder_unavailable", message = ex.Message }, statusCode: 422);
+            }
             catch (ArgumentException ex)
             {
                 return Results.BadRequest(new { error = ex.Message });
@@ -72,6 +76,10 @@ public sealed class AiVisualExtension : FullExtensionBase
             {
                 var request = await AiVisualSearchRequestReader.ReadAsync<ImageFilter>(httpRequest, ct);
                 return Results.Ok(await searchService.SearchImagesAsync(request, ct));
+            }
+            catch (VisualEncoderUnavailableException ex)
+            {
+                return Results.Json(new { code = "visual_encoder_unavailable", message = ex.Message }, statusCode: 422);
             }
             catch (ArgumentException ex)
             {
