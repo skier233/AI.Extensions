@@ -426,7 +426,8 @@ internal sealed class AiVisualSemanticSearchService(
                     Modality = query.Query.Modality,
                     IsSemantic = query.Query.IsSemantic,
                     SourceKey = VisualSourceKey,
-                    SectionIndex = 0,
+                    // Segment matches need section rows. MatchesTargetScope discards asset rows.
+                    SectionIndex = query.TargetScope == TargetEmbeddingScope.Section ? null : 0,
                 },
                 ct);
 
