@@ -92,6 +92,7 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         services.AddScoped<AiFaceReferenceSuggestionDecisionHandler>();
         services.AddSingleton<IFaceSuggestionDecisionHandler, ExtensionFaceSuggestionDecisionHandler>();
         services.AddScoped<AiFaceSuggester>();
+        services.AddSingleton<IFaceIdentificationProvider, AiFaceIdentificationProvider>();
         services.AddSingleton<IFaceSuggester, ExtensionFaceSuggester>();
         services.AddSingleton<IFaceLinkImpactProvider, ExtensionFaceLinkImpactProvider>();
         services.AddSingleton<IFaceOccurrenceEditor, ExtensionFaceOccurrenceEditor>();
@@ -120,6 +121,7 @@ public sealed class AiFacesExtension : FullExtensionBase, IPermissionContributor
         // the cross-extension exchange. Without publishing them the host falls back to the empty
         // suggester and no face ever lists a suggestion.
         PublishContributions<IFaceSuggester>(services);
+        PublishContributions<IFaceIdentificationProvider>(services);
         PublishContributions<IFaceLinkImpactProvider>(services);
         PublishContributions<IFaceSuggestionDecisionHandler>(services);
         PublishContributions<IFaceLifecycleParticipant>(services);
@@ -544,8 +546,8 @@ internal sealed class AiFacesContributor(
     AiFacesPersistenceService persistenceService,
     AiFaceIdentityWorkGate? workGate = null) : IAiCapabilityContributor
 {
-    private const string FaceDetectionModel = "face_detector_torchexport";
-    private const string FaceEmbeddingModel = "face_embedding_torchexport";
+    internal const string FaceDetectionModel = "face_detector_torchexport";
+    internal const string FaceEmbeddingModel = "face_embedding_torchexport";
 
     private readonly AiFacePreparationService _preparationService = preparationService;
     private readonly AiFacesPersistenceService _persistenceService = persistenceService;
