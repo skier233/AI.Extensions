@@ -58,6 +58,143 @@ public sealed class AiFacesPreparationServiceTests
         Assert.Equal(expectedIdentities, (await store.LoadAsync()).Identities.Count);
     }
 
+    // Identity i is face-000{i+1}. It scores scores[i] against the query and 0.56 against every other identity,
+    // so all of them pass as duplicates of each other. Performer 0 means the face has no link.
+    [Theory]
+    // Close faces of different performers: neither gets the query.
+    [InlineData(new[] { 0.57, 0.56 }, new[] { 1, 2 }, "face-0003")]
+    // Close faces of one performer, or without two conflicting links: the best one gets it.
+    [InlineData(new[] { 0.57, 0.56 }, new[] { 1, 1 }, "face-0001")]
+    [InlineData(new[] { 0.57, 0.56 }, new[] { 0, 0 }, "face-0001")]
+    [InlineData(new[] { 0.57, 0.56 }, new[] { 1, 0 }, "face-0001")]
+    [InlineData(new[] { 0.57, 0.56 }, new[] { 0, 2 }, "face-0001")]
+    // The conflict is between two rivals of an unlinked best face.
+    [InlineData(new[] { 0.57, 0.56, 0.55 }, new[] { 0, 1, 2 }, "face-0004")]
+    // A rival outside the margin is no conflict.
+    [InlineData(new[] { 0.63, 0.57 }, new[] { 1, 2 }, "face-0001")]
+    [InlineData(new[] { 0.57, 0.56, 0.51 }, new[] { 1, 1, 2 }, "face-0001")]
+    // Above the 0.60 promoted merge floor, the final reconciliation must not absorb the new face either.
+    [InlineData(new[] { 0.63, 0.62 }, new[] { 1, 2 }, "face-0003")]
+    [InlineData(new[] { 0.62, 0.63 }, new[] { 1, 2 }, "face-0003")]
+    [InlineData(new[] { 0.63, 0.62, 0.61 }, new[] { 0, 1, 2 }, "face-0004")]
+    // Nor may a weaker match outside the margin, which would settle the conflict by the back door.
+    [InlineData(new[] { 0.67, 0.66, 0.61 }, new[] { 1, 2, 1 }, "face-0004")]
+    public async Task Prepare_KeepsNewFaceSeparateWhenCloseMatchesAreLinkedToDifferentPerformers(
+        double[] scores, int[] performerIds, string expectedFaceKey)
+    {
+        var (store, service, request) = await CreateLinkConflictAsync(scores, performerIds);
+        var faceKeys = (await store.LoadAsync()).Identities.Select(static identity => identity.FaceKey).ToArray();
+
+        var batch = await service.PrepareAsync(request);
+
+        Assert.Equal(expectedFaceKey, Assert.Single(batch.Faces).FaceKey);
+        Assert.Equal(expectedFaceKey, Assert.Single(batch.Detections).RefKey);
+        Assert.Equal(expectedFaceKey, Assert.Single(batch.FaceAppearances).RefKey);
+
+        var snapshot = await store.LoadAsync();
+        Assert.Equal(
+            faceKeys.Append(expectedFaceKey).Distinct().Order(),
+            snapshot.Identities.Select(static identity => identity.FaceKey).Order());
+        Assert.Equal(
+            expectedFaceKey,
+            Assert.Single(snapshot.Identities, static identity => identity.AssetIds.Contains("image-query")).FaceKey);
+
+        // The conflict is no proof that these are different people, so nothing is kept for later runs.
+        Assert.Empty(snapshot.SeenTogether);
+    }
+
+    // A second run of the same image starts with the separate face stored. Seen from either linked face it is an
+    // uncontested match, because the other linked face is vetoed, so the first pass must look from its side too.
+    // The observation count decides which face would survive a merge: 1 the linked face, 10 the separate one.
+    [Theory]
+    [InlineData(new[] { 0.63, 0.62 }, new[] { 1, 2 }, 1)]
+    [InlineData(new[] { 0.63, 0.62 }, new[] { 1, 2 }, 10)]
+    [InlineData(new[] { 0.62, 0.63 }, new[] { 1, 2 }, 1)]
+    // Within the identity margin (0.05) that caused the conflict, but outside the consolidation margin (0.03).
+    [InlineData(new[] { 0.66, 0.62 }, new[] { 1, 2 }, 1)]
+    // The best face has no link, and a weaker third candidate is above the merge floor.
+    [InlineData(new[] { 0.63, 0.62, 0.61 }, new[] { 0, 1, 2 }, 1)]
+    [InlineData(new[] { 0.67, 0.66, 0.61 }, new[] { 1, 2, 1 }, 1)]
+    public async Task Prepare_ReanalysisKeepsFaceSeparateWhileItsMatchesAreLinkedToDifferentPerformers(
+        double[] scores, int[] performerIds, int separateFaceObservations)
+    {
+        var (store, service, request) = await CreateLinkConflictAsync(scores, performerIds);
+        var separateFaceKey = Assert.Single((await service.PrepareAsync(request)).Faces).FaceKey;
+        var stored = await store.LoadAsync();
+        var storedFaceKeys = stored.Identities.Select(static identity => identity.FaceKey).Order().ToArray();
+        Assert.Equal(scores.Length + 1, storedFaceKeys.Length);
+        Assert.Single(stored.Identities, identity => identity.FaceKey == separateFaceKey).ObservationCount = separateFaceObservations;
+
+        var batch = await service.PrepareAsync(request);
+
+        Assert.Equal(separateFaceKey, Assert.Single(batch.Faces).FaceKey);
+        Assert.Equal(separateFaceKey, Assert.Single(batch.Detections).RefKey);
+        Assert.Equal(separateFaceKey, Assert.Single(batch.FaceAppearances).RefKey);
+
+        var snapshot = await store.LoadAsync();
+        Assert.Equal(storedFaceKeys, snapshot.Identities.Select(static identity => identity.FaceKey).Order());
+        Assert.Equal(
+            separateFaceKey,
+            Assert.Single(snapshot.Identities, static identity => identity.AssetIds.Contains("image-query")).FaceKey);
+        Assert.Empty(snapshot.SeenTogether);
+    }
+
+    [Fact]
+    public async Task Prepare_ReanalysisMergesSeparateFaceOnceAnExclusionSettlesTheLinkConflict()
+    {
+        var (store, service, request) = await CreateLinkConflictAsync([0.63, 0.62], [1, 2]);
+        Assert.Equal("face-0003", Assert.Single((await service.PrepareAsync(request)).Faces).FaceKey);
+
+        // Another file proved that the separate face is not the second linked face, so only the first is left.
+        (await store.LoadAsync()).AddSeenTogether([new AiFaceIdentityExclusionPair("face-0002", "face-0003")]);
+        var batch = await service.PrepareAsync(request);
+
+        Assert.Equal("face-0001", Assert.Single(batch.Faces).FaceKey);
+        Assert.Equal(
+            new[] { "face-0001", "face-0002" },
+            (await store.LoadAsync()).Identities.Select(static identity => identity.FaceKey).Order());
+    }
+
+    // Stored faces as in the theory above, and an image whose face has the given scores against them.
+    private static async Task<(InMemoryFaceIdentityStore Store, AiFacePreparationService Service, AiDispatchRequest Request)> CreateLinkConflictAsync(
+        double[] scores, int[] performerIds)
+    {
+        var (identityVectors, query) = VectorsWithScores(scores, mutualSimilarity: 0.56);
+        var faceKeys = scores.Select(static (_, index) => $"face-{index + 1:0000}").ToArray();
+        var store = new InMemoryFaceIdentityStore();
+        await store.SaveAsync(new FaceIdentitySnapshot
+        {
+            NextIdentityOrdinal = scores.Length + 1,
+            Identities = faceKeys.Select((faceKey, index) => PromotedIdentity(faceKey, identityVectors[index])).ToList(),
+        });
+        var links = AiFaceLinkedPerformers.FromLinks(faceKeys
+            .Select((faceKey, index) => new KeyValuePair<string, int>(faceKey, performerIds[index]))
+            .Where(static link => link.Value != 0));
+        return (store, CreateService(store, linkedPerformers: links), BuildImageRequest("image-query", 0.95, 24.0, query));
+    }
+
+    // Unit vectors: identities that share one axis (which gives the mutual similarity) and own one axis each,
+    // and the query with the requested cosine against each. The last axis takes the rest of the query's length.
+    private static (IReadOnlyList<List<float>> Identities, List<float> Query) VectorsWithScores(double[] scores, double mutualSimilarity)
+    {
+        var shared = Math.Sqrt(mutualSimilarity);
+        var own = Math.Sqrt(1 - mutualSimilarity);
+        var query = new double[scores.Length + 2];
+        query[0] = shared * scores.Sum() / (1 - mutualSimilarity + (scores.Length * mutualSimilarity));
+        var identities = new List<List<float>>();
+        for (var index = 0; index < scores.Length; index++)
+        {
+            query[index + 1] = (scores[index] - (shared * query[0])) / own;
+            var identity = new float[query.Length];
+            identity[0] = (float)shared;
+            identity[index + 1] = (float)own;
+            identities.Add([.. identity]);
+        }
+
+        query[^1] = Math.Sqrt(1 - query.Sum(static value => value * value));
+        return (identities, query.Select(static value => (float)value).ToList());
+    }
+
     private static StoredFaceIdentity PromotedIdentity(string faceKey, List<float> vector)
         => new()
         {

@@ -146,8 +146,15 @@ public sealed class AiFaceReviewEvidenceTests
         await db.SaveChangesAsync();
         Assert.True((await Compare())[candidate.Id].SharesMedia);
         // A close rival beyond the first page must still veto a match.
-        for (var i = 0; i < 512; i++)
-            AddVector(competitor, $"other-{i}", 1);
+        // Rival reads use only the vector, so the filler needs no appearances or metadata.
+        var distant = new float[512];
+        distant[1] = 1;
+        var filler = new Pgvector.Vector(distant);
+        db.AddRange(Enumerable.Range(0, AiFaceReviewEvidenceProvider.RivalPageSize).Select(_ => new Embedding
+        {
+            HostType = EmbeddingHostType.Face, HostId = competitor.Id, Modality = EmbeddingModality.Face,
+            Kind = "face.embed.v1", KindFamily = "face.v1", SourceKey = "ext:ai.faces", Dim = 512, Vector = filler,
+        }));
         AddVector(competitor, "late-rival", 0);
         await db.SaveChangesAsync();
         Assert.Empty(await Compare());

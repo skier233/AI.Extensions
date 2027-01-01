@@ -170,6 +170,13 @@ internal sealed record AiFaceReconciliationContext(
     /// </summary>
     public bool LinksLowerMergeFloor { get; init; } = true;
 
+    /// <summary>
+    /// Whether an unlinked identity stays unmerged while faces of different performers match it about equally
+    /// well. Asset analysis turns it on, so reconciliation does not settle a conflict that assignment left
+    /// open. It is worked out from the loaded identities and links on every pass and never stored.
+    /// </summary>
+    public bool KeepsLinkConflictsApart { get; init; }
+
     private static bool Contains(StoredFaceIdentity identity, string assetId)
         => identity.AssetIds.Any(value => string.Equals(value, assetId, StringComparison.OrdinalIgnoreCase));
 }
@@ -217,6 +224,15 @@ internal sealed class AiFaceLinkedPerformers
         performerId = 0;
         return !string.IsNullOrWhiteSpace(faceKey) && _performerIdByFaceKey.TryGetValue(faceKey, out performerId);
     }
+
+    /// <summary>True when at least two of the faces are linked to different performers. Unlinked faces are ignored.</summary>
+    public bool NameDifferentPerformers(IEnumerable<string> faceKeys)
+        => faceKeys
+            .Where(_performerIdByFaceKey.ContainsKey)
+            .Select(faceKey => _performerIdByFaceKey[faceKey])
+            .Distinct()
+            .Skip(1)
+            .Any();
 
     /// <summary>
     /// Records that <paramref name="duplicateFaceKey"/> was merged into <paramref name="targetFaceKey"/>.

@@ -144,7 +144,11 @@ internal sealed class AiFacePreparationService
             referencePack,
             settings,
             applyReferenceMatches: false,
-            new AiFaceReconciliationContext(userExclusions, CurrentAssetId: null, linkedPerformers) { LinksLowerMergeFloor = false });
+            new AiFaceReconciliationContext(userExclusions, CurrentAssetId: null, linkedPerformers)
+            {
+                LinksLowerMergeFloor = false,
+                KeepsLinkConflictsApart = true,
+            });
 
         userExclusions = userExclusions.Remap(initialReconciliation.MergedFaceKeyMap);
         var emittedFaces = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -223,6 +227,7 @@ internal sealed class AiFacePreparationService
                     concurrentFaceKeys,
                     overlappingFaceKeys,
                     ResolveKnownExclusions(coOccurrence, footprintByFaceKey, userExclusions),
+                    linkedPerformers,
                     ref concurrencyBlockedMatches);
 
             if (identity is not null && HasConflictingReference(identity, referenceMatch))
@@ -275,7 +280,11 @@ internal sealed class AiFacePreparationService
         var reconciliationContext = new AiFaceReconciliationContext(
             userExclusions.IsEmpty ? assetExclusions : assetExclusions.With(userExclusions.Pairs),
             request.Context.AssetId,
-            linkedPerformers) { LinksLowerMergeFloor = false };
+            linkedPerformers)
+        {
+            LinksLowerMergeFloor = false,
+            KeepsLinkConflictsApart = true,
+        };
         // Keep the proof for later runs. Without it, the next file these two people appear in apart would
         // be free to merge them at the ordinary floors, because this file's frames are not looked at again.
         snapshot.AddSeenTogether(concurrentPairs);
@@ -739,6 +748,7 @@ internal sealed class AiFacePreparationService
         IReadOnlySet<string> concurrentFaceKeys,
         IReadOnlySet<string> overlappingFaceKeys,
         AiFaceIdentityExclusions exclusions,
+        AiFaceLinkedPerformers? linkedPerformers,
         ref int concurrencyBlockedMatches)
     {
         var ranked = identities
@@ -784,6 +794,18 @@ internal sealed class AiFacePreparationService
 
         if ((best.Score - secondBest) < settings.IdentityAmbiguityMargin)
         {
+            // Close candidates linked to different performers are different people by the user's own word,
+            // however alike they look, and nothing here says which of them this track is. The conflict may
+            // be between two rivals while the best candidate has no link. Reconciliation repeats this check
+            // (KeepsLinkConflictsApart), so it does not merge the new identity into one of them afterwards.
+            var closeFaceKeys = ranked
+                .TakeWhile(candidate => (best.Score - candidate.Score) < settings.IdentityAmbiguityMargin)
+                .Select(static candidate => candidate.Identity.FaceKey);
+            if (linkedPerformers?.NameDifferentPerformers(closeFaceKeys) == true)
+            {
+                return null;
+            }
+
             // An ambiguous best match usually means the runner-ups are duplicates of the best
             // identity (the same person already split across faces). Refusing the match would mint
             // yet another duplicate — the snowball that splits one performer across many faces — so
